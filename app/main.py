@@ -40,6 +40,9 @@ settings.apply({key: os.environ[env] for key, env in {
     "llm_dispute_rounds": "IMPORT_LLM_DISPUTE_ROUNDS", "llm_timeout_sec": "IMPORT_LLM_TIMEOUT_SEC",
     "llm_context_length": "IMPORT_LLM_CONTEXT_LENGTH",
     "llm_enable_thinking": "IMPORT_LLM_ENABLE_THINKING",
+    "llm_thinking_mode": "IMPORT_LLM_THINKING_MODE",
+    "llm_review_budget_min": "IMPORT_LLM_REVIEW_BUDGET_MIN",
+    "llm_review_effort": "IMPORT_LLM_REVIEW_EFFORT",
 }.items() if env in os.environ})
 scanner = Scanner(repo, settings)
 business = BusinessAdapter(settings)
@@ -110,16 +113,16 @@ def task_view(row: dict) -> dict:
         "patient_unmatched": "未匹配患者", "skipped": "已跳过", "unstable": "等待文件稳定",
         "matching": "匹配病例", "schema_loading": "读取 CRF", "case_snapshot": "保存原值快照",
         "image_uploading": "上传原图", "ai_suggesting": "AI 建议", "dispute_review": "独立争议复核",
-        "validating": "校验字段", "verifying": "回读核验", "needs_review": "需要复核",
+        "validating": "校验字段", "verifying": "回读核验", "needs_review": "导入未完成",
         "succeeded_with_issues": "已保存有提示",
         "scanned_no_fields": "扫描成功，无可录入字段",
     }.get(status, status or "未知")
     if status == "scanned_no_fields":
         row["status_message"] = row["status_label"]
     elif status in {"succeeded", "succeeded_with_issues"}:
-        row["status_message"] = f"已保存并核验 {row.get('imported_field_count') or 0} 个字段" + ("，有待复核提示" if status == "succeeded_with_issues" else "")
+        row["status_message"] = f"已保存并核验 {row.get('imported_field_count') or 0} 个字段" + ("，部分字段未写入或有提示" if status == "succeeded_with_issues" else "")
     elif status == "needs_review":
-        row["status_message"] = row.get("error_message") or "尚未完成写入核验，请打开详情查看待处理问题"
+        row["status_message"] = row.get("error_message") or "尚未完成写入核验，请查看导入日志"
     elif status in {"api_failed", "ocr_failed", "conflict", "disease_unmatched", "patient_unmatched", "skipped"}:
         row["status_message"] = row.get("error_message") or "处理失败，请打开详情查看原因"
     else:
@@ -199,22 +202,46 @@ def fetch_task(task_id: int, *, for_log: bool = False):
         diff_by_id = {str(item.get("field_id")): item for item in result["diff"] if isinstance(item, dict)}
         result["field_matches"] = []
         candidates_by_id = {str(item.get("field_id")): item for item in result["fields"]}
-        match_fields = schema_fields or result["fields"]
+        # A stored write and a model match are distinct. Only include the
+        # latest assessment round, retaining each occurrence in its own list.
+        from collections import defaultdict, Counter
+        latest = max((a["round_no"] for a in result["assessments"]), default=0)
+        assessed = defaultdict(list)
+        statuses = Counter()
+        open_ids = {i["payload"].get("candidate_id") for i in result["issues"] if i["status"] == "open"}
+        for row in result["assessments"]:
+            if row["round_no"] == latest:
+                item = row["candidate"]
+                assessed[item["field_id"]].append(row)
+                statuses[row["disposition"]] += 1
+        match_fields = result["field_definitions"] or schema_fields or result["fields"]
+        result["matching_counts"] = {
+            "round": latest, "candidates": sum(statuses.values()), "dispositions": dict(statuses),
+            "matched_fields": len(set(assessed).intersection(f.get("field_id") or f.get("id") for f in match_fields if isinstance(f, dict))),
+            "verified": sum(x["decision"] == "verified" for x in result["fields"]),
+            "open_candidates": sum(row["id"] in open_ids for rows in assessed.values() for row in rows),
+        }
         for definition in match_fields:
             if not isinstance(definition, dict):
                 continue
-            field_id = str(definition.get("id") or definition.get("field_id") or definition.get("name") or "")
+            field_id = str(definition.get("field_id") or definition.get("id") or definition.get("name") or "")
             if not field_id or field_id == "case_no":
                 continue
             field = candidates_by_id.get(field_id, {})
             match = diff_by_id.get(field_id, {})
+            rows = assessed.get(field_id, [])
+            summaries = [{"id": r["id"], "page": r["candidate"].get("source_page"),
+                          "proposed": r["candidate"].get("proposed_value"), "status": r["disposition"],
+                          "open": r["id"] in open_ids} for r in rows]
             result["field_matches"].append({
                 **field,
                 "field_id": field_id,
                 "field_label": definition.get("label") or definition.get("title") or definition.get("name") or field.get("field_label") or field_id,
-                "recognized": match.get("recognized", field.get("normalized_value")),
+                "candidate_matches": summaries,
+                "recognized": match.get("recognized", field.get("normalized_value")) if not rows else (
+                    summaries[0]["proposed"] if len(rows) == 1 else [s["proposed"] for s in summaries]),
                 "current": match.get("current"),
-                "kind": match.get("kind", "unmapped" if not field.get("normalized_value") else "pending"),
+                "kind": match.get("kind", field.get("decision") or (rows[0]["disposition"] if rows else "unmapped")),
             })
         return result
 
@@ -719,6 +746,12 @@ class ConfigPayload(BaseModel):
     llm_timeout_sec: int | None = Field(default=None, ge=5, le=3600)
     llm_context_length: int | None = Field(default=None, ge=4096, le=1048576)
     llm_enable_thinking: bool | None = None
+    llm_thinking_mode: str | None = None
+    llm_review_budget_min: int | None = Field(default=None, ge=0, le=1440)
+    llm_review_effort: str | None = None
+    llm_review_conflicts: bool | None = None
+    llm_review_objects: bool | None = None
+    llm_review_coverage: bool | None = None
     attachment_endpoint: str | None = None
     auth_uid: str | None = None
     auth_username: str | None = None
@@ -934,7 +967,7 @@ def delete_task(task_id: int):
                 if not row:
                     raise HTTPException(404, "任务不存在")
                 c.execute("DELETE FROM replay_samples WHERE task_id=?", (task_id,))
-                for table in ("candidate_assessments", "case_snapshots", "ai_runs", "review_issues", "task_images", "write_batches", "schema_snapshot_reads"):
+                for table in ("saved_proposals", "candidate_assessments", "case_snapshots", "ai_runs", "review_issues", "task_images", "write_batches", "schema_snapshot_reads"):
                     c.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM events WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM audits WHERE task_id=?", (task_id,))
@@ -1204,6 +1237,11 @@ def retry_ocr_task(task_id: int):
 @app.post("/api/tasks/{task_id}/retry-matching")
 def retry_matching_task(task_id: int):
     return queue_task_retry(task_id, "matching", "retry_matching")
+
+
+@app.post("/api/tasks/{task_id}/retry-saved")
+def retry_saved_task(task_id: int):
+    return queue_task_retry(task_id, "saved", "retry_saved")
 
 
 @app.post("/api/tasks/{task_id}/retry-write")

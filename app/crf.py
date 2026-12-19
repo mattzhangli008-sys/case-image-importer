@@ -159,6 +159,8 @@ def validate_value(field: dict, value: Any, dictionary: Any = None) -> tuple[Any
     # Unwrap before validating the underlying scalar, then serialize it once
     # below. This keeps repeated validation idempotent for unit-bearing fields.
     while isinstance(value, dict) and "value" in value:
+        if field.get("options") and ("key" in value or "label" in value):
+            return None, "enum_unmapped"
         if value.get("unit") is not None and str(value["unit"]) != str(field.get("unit")):
             return None, "type_invalid"
         value = value["value"]
@@ -177,11 +179,20 @@ def validate_value(field: dict, value: Any, dictionary: Any = None) -> tuple[Any
             multi = show in {"checkbox", "multiselect", "multi_select", "select-multiple", "select_multiple", "multiple_select", "select-multi", "select_multiple"}
             if show not in {"radio", "select", "single_select", "select-single", "select_single"} and not multi:
                 return None, "type_invalid"
-            values = value if isinstance(value, list) else ([x.strip() for x in str(value).split(",")] if multi else [value])
+            values = value if isinstance(value, list) else ([x.strip() for x in str(value).split(",")] if multi and isinstance(value, str) else [value])
             if not values or not multi and len(values) != 1:
                 return None, "enum_unmapped"
             mapped = []
             for raw in values:
+                # Models sometimes echo the catalog entry. Never trust a key
+                # paired with another option's label, even for a multi-select.
+                if isinstance(raw, dict):
+                    if set(raw) != {"key", "label"} or type(raw["key"]) not in (str, int):
+                        return None, "enum_unmapped"
+                    matches = [x for x in options if str(raw["key"]) == x["key"]]
+                    if len(matches) != 1 or raw["label"] != matches[0]["label"]:
+                        return None, "enum_unmapped"
+                    raw = matches[0]["key"]
                 exact = [x["key"] for x in options if str(raw) == x["key"]]
                 matches = exact or [x["key"] for x in options if str(raw).strip() == x["label"]]
                 if len(matches) != 1:

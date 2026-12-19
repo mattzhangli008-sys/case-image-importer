@@ -57,7 +57,23 @@ python -m venv .venv
 
 启动时会通过 `SYSTEM_API_URL` 读取系统项目中心可访问的专病库，并在扫描根目录下为每个库创建同名目录。本机直接运行时该地址默认是 `http://localhost:18000`；Docker 模式使用 `.env.example` 中的 `http://host.docker.internal:18000`，让容器访问宿主机系统。鉴权支持两种方式：直接将 Bearer Token 配置到 `.env` 的 `IMPORT_AUTH_TOKEN`；或者在“配置”界面设置系统用户名和明文密码（也可使用 `IMPORT_AUTH_USERNAME`、`IMPORT_AUTH_PASSWORD` 环境变量），导入器会调用 `/api/sys/auth/access/public/key` 获取公钥、按系统前端相同的 RSA 方式加密密码，再调用 `/api/sys/auth/login` 自动获取并缓存 token。用户名和密码会保存在导入器本地 SQLite 配置中，密码不会通过配置接口或页面回显；请确保该文件仅由受信任用户访问。若系统 API 需要指定用户上下文，可同时设置 `IMPORT_AUTH_UID`。列表读取失败会记录到导入器事件中，不会阻止服务启动，也不会删除已有目录。
 
-“导入配置”中可选择本地或云端 LLM，设置 OpenAI-compatible API Base URL、模型名称、云端 API Key、争议复核轮数、请求超时、上下文长度及思考模式；思考模式默认关闭。“保存并测试 LLM 连接”只发送合成文本。多页文件先按报告边界识别，再逐份报告通过轻量字段索引路由到可能的完整表单，报告之间不合并。普通表单以完整表单为最小单位；超过 500 个字段（作为两阶段召回的触发条件，不是截断点）或超过上下文预算的单个表单先进行字段召回，再对召回字段恢复完整选项、重复组和依赖定义做详细匹配；路由不确定或发现未覆盖 OCR 证据时扩大到全部表单或保留复核问题。模型目录只发送匹配和值映射需要的元数据，完整 CRF 定义仍保存在本地用于确定性校验和写入。候选保留原始页码，之后仍按报告执行冲突检查。上下文长度默认 262144 tokens，单次报告请求会额外预留输出和安全空间；使用本地 Ollama 时，会按请求估算输入规模设置 `num_ctx`，并通过 `think` 配置思考模式；使用 LM Studio（默认端口 1234）时，会发送 `reasoning_effort` 和 `chat_template_kwargs.enable_thinking`。DashScope 与 DeepSeek 官方兼容接口也会收到相应的思考模式参数。API Key 保存在本地 SQLite，不会通过读取配置或配置事件回显；留空表示保留已存密钥，勾选清除密钥才会删除。Docker 默认本地地址为 `http://host.docker.internal:1234/v1`（适用于宿主机 LM Studio）。环境变量 `IMPORT_LLM_PROVIDER`、`IMPORT_LLM_BASE_URL`、`IMPORT_LLM_MODEL`、`IMPORT_LLM_API_KEY`、`IMPORT_LLM_DISPUTE_ROUNDS`、`IMPORT_LLM_TIMEOUT_SEC`、`IMPORT_LLM_CONTEXT_LENGTH`、`IMPORT_LLM_ENABLE_THINKING` 可以初始化配置；环境变量在服务启动时优先于 SQLite 中的 LLM 设置。
+“导入配置”中可选择本地或云端 LLM，设置 OpenAI-compatible API Base URL、模型名称、云端 API Key、争议复核轮数、请求超时、上下文长度及思考模式；新安装默认使用智能模式，旧配置保留原开关对应的策略。“保存并测试 LLM 连接”只发送合成文本。多页文件先按报告边界识别，再逐份报告通过轻量字段索引路由到可能的完整表单，报告之间不合并。普通表单以完整表单为最小单位；超过 500 个字段（作为两阶段召回的触发条件，不是截断点）或超过上下文预算的单个表单先进行字段召回，再对召回字段恢复完整选项、重复组和依赖定义做详细匹配；路由不确定或发现未覆盖 OCR 证据时扩大到全部表单或保留复核问题。模型目录只发送匹配和值映射需要的元数据，完整 CRF 定义仍保存在本地用于确定性校验和写入。候选保留原始页码，之后仍按报告执行冲突检查。上下文长度默认 262144 tokens，单次报告请求会额外预留输出和安全空间；使用本地 Ollama 时，会按请求估算输入规模设置 `num_ctx`，并通过 `think` 配置思考模式；使用 LM Studio（默认端口 1234）时，会发送 `reasoning_effort` 和 `chat_template_kwargs.enable_thinking`。DashScope 与 DeepSeek 官方兼容接口也会收到相应的思考模式参数。API Key 保存在本地 SQLite，不会通过读取配置或配置事件回显；留空表示保留已存密钥，勾选清除密钥才会删除。Docker 默认本地地址为 `http://host.docker.internal:1234/v1`（适用于宿主机 LM Studio）。环境变量 `IMPORT_LLM_PROVIDER`、`IMPORT_LLM_BASE_URL`、`IMPORT_LLM_MODEL`、`IMPORT_LLM_API_KEY`、`IMPORT_LLM_DISPUTE_ROUNDS`、`IMPORT_LLM_TIMEOUT_SEC`、`IMPORT_LLM_CONTEXT_LENGTH`、`IMPORT_LLM_ENABLE_THINKING` 可以初始化配置；环境变量在服务启动时优先于 SQLite 中的 LLM 设置。
+
+### 思考策略与局部复核
+
+在“导入配置 → 思考策略”选择后保存。修改对新一轮匹配生效。
+
+| 策略 | 首轮匹配 | 额外复核 |
+| --- | --- | --- |
+| 极速 `off` | 关闭思考 | 不增加智能复核 |
+| 智能 `smart` | 关闭思考 | 只复核有具体证据线索的疑点 |
+| 深度 `deep` | 全流程开启思考 | 不另加智能复核 |
+
+- 智能模式默认每次匹配累计预留 15 分钟复核调用时间，强度 High，每批 1 轮。可选 Low、1–3 轮，可独立关闭冲突、多对象和漏填检查。预算为 0 时只标记疑点。模板变化导致的同轮重新评估共用余额。请求超时会随余额缩短，网络连接及服务端处理可能超出预算，超时或过期的答复不会放行候选。
+- 按原页证据组合每批最多 12 个字段，估算输入上限为 8192 tokens，同时受实际上下文限制。原文中的字段名与值、模板声明的概念词，以及空结果或路由不确定时的字段名线索用于查漏。无法保证识别所有同义表述、表格布局或跨页遗漏。无原文、冲突未解、缺少实例或选取规则时保留核对提示。
+- 只有单一低置信度疑点在各轮值、原页和引文一致时可上调置信度。全新补提限于唯一、逐字可核对的简单单值字段。两者仍须通过原有校验和写入回读。复核不能自动裁决跨报告冲突或覆盖已有值，需在专病库核对。可在任务详情和导出日志查看复核结果，`smart_review.result` 记录原因、变化、耗时和余额，`ai.dispute.completed` 记录模型返回的用量。
+- 重新匹配按策略、请求强度区分缓存，智能复核独立请求。“用已有识别结果自动补空”复用已保存的候选，不调用模型。更换策略对照时应使用隔离的测试病例，避免正式写入。
+- 启动时优先读取 `IMPORT_LLM_THINKING_MODE`、`IMPORT_LLM_REVIEW_BUDGET_MIN` 和 `IMPORT_LLM_REVIEW_EFFORT`。旧的 `IMPORT_LLM_ENABLE_THINKING=true/false` 对应深度或极速。若希望页面设置重启后仍生效，移除对应的环境变量。LM Studio 和本地 Qwen 兼容端点发送推理强度，Ollama、DashScope 和 DeepSeek 使用布尔或启停开关。其他兼容接口是否支持思考控制取决于服务实现，可通过推理用量核实。
 
 当前任务链路直接使用配置的 PaddleOCR API 和独立 OpenAI-compatible LLM，不调用业务系统 `ocr/recognize_img`。请先在测试专病库和测试患者目录验证字段/表单归属、图片关联及病例状态保持，再启用真实目录处理。云 API Key 的 IP 限制必须允许 importer 主机的出口地址；遇到供应商 401/403 时任务会进入可见问题，不会重试或降级写病例。
 

@@ -32,7 +32,7 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
     def join(left, right):
         parents[root(right)] = root(left)
 
-    rows, by_field = {}, defaultdict(list)
+    rows, by_field, tables = {}, defaultdict(list), {}
     for index, item in enumerate(candidates):
         field = fields.get(item["field_id"], {})
         by_field[item["field_id"]].append(index)
@@ -42,6 +42,11 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
             if key in rows:
                 join(index, rows[key])
             rows[key] = index
+            if item.get("mapped_by") == "ocr_row":
+                table = parent, item.get("report_id")
+                if table in tables:
+                    join(index, tables[table])
+                tables[table] = index
 
     for index, item in enumerate(candidates):
         field = fields.get(item["field_id"], {})

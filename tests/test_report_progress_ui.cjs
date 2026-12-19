@@ -152,13 +152,27 @@ test('completion refreshes the full drawer to show final saved fields',async()=>
   assert.deepEqual(opened,[16]);
 });
 
-test('completion preserves an open manual correction form',async()=>{
-  const {task}=taskData();const {context,element}=setup(task);
-  const updated={...task,status:'succeeded_with_issues',status_label:'已保存有提示',updated_at:'after'};
-  context.fetch=async()=>({ok:true,json:async()=>({items:[updated]})});
-  context.api=async()=>updated;context.document.querySelector=()=>({checked:true});
-  context.openTask=async()=>{throw Error('Must preserve form')};
-  await context.refreshAIProgress();
-  assert.equal(context.current.status,'succeeded_with_issues');
-  assert.match(element('reportProgress').textContent,/已保存有提示/);
+test('review separates matched fields, candidates and verified writes',()=>{
+  const {context}=setup();
+  const html=context.reportPanel({
+    matching_counts:{round:2,candidates:21,matched_fields:8,verified:2,open_candidates:17},
+    assessments:[],status:'succeeded_with_issues'
+  });
+  assert.match(html,/21 条候选 · 涉及 8 个字段/);
+  assert.match(html,/未写入 17 条 · 累计回读核验 2 个字段实例/);
+  assert.doesNotMatch(source,/按报告预览补录|确认此候选|人工确认|reviewOperator|actIssue|editIssue/);
+  assert.match(source,/用已有识别结果自动补空/);
+});
+
+test('smart controls preserve a zero budget and show active review progress', () => {
+  const {context}=setup();
+  const form=context.thinkingConfig({llm_thinking_mode:'smart',llm_review_budget_min:0,llm_review_objects:false});
+  assert.match(form,/value="smart" selected/);
+  assert.match(form,/cfg_llm_review_budget_min"[^>]*value="0"/);
+  assert.doesNotMatch(form,/id="cfg_llm_review_objects" checked/);
+  assert.match(context.thinkingConfig({llm_thinking_mode:'deep'}),/id="smartReviewOptions" hidden/);
+  const {task}=taskData();
+  task.status='dispute_review';
+  task.ai_runs=[{phase:'dispute',round_no:1,status:'running',input:{fields:{x:{},y:{}}}}];
+  assert.match(context.reportProgressText(task),/智能复核，核对 2 个字段/);
 });

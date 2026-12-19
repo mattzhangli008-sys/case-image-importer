@@ -49,6 +49,8 @@ class Repository:
             CREATE TABLE IF NOT EXISTS audits (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), operator_id TEXT, action TEXT NOT NULL, old_value_json TEXT, new_value_json TEXT, request_id TEXT, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY, disease_name TEXT NOT NULL, disease_id TEXT, version TEXT NOT NULL, schema_json TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(disease_name, version));
             CREATE TABLE IF NOT EXISTS mappings (id INTEGER PRIMARY KEY, disease_name TEXT NOT NULL, source_key TEXT NOT NULL, field_id TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(disease_name, source_key));
+            CREATE TABLE IF NOT EXISTS saved_proposals (task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+                input_hash TEXT NOT NULL, proposals_json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS replay_samples (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, replayed_at TEXT);
             CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, task_id INTEGER, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS schema_snapshots (id INTEGER PRIMARY KEY, disease_code TEXT NOT NULL, version_number TEXT NOT NULL, form_id TEXT, schema_hash TEXT NOT NULL, template_hash TEXT NOT NULL, dict_hash TEXT NOT NULL, snapshot_hash TEXT NOT NULL, payload_json TEXT NOT NULL, fetched_at TEXT NOT NULL, UNIQUE(disease_code,snapshot_hash));

@@ -1,4 +1,4 @@
-// Phase D workbench. Values are always submitted to the controlled resolve API.
+// Read-only import progress, diagnostic messages and recorded field evidence.
 const jsonText = value => JSON.stringify(value, null, 2) ?? '';
 const activeTaskStatuses = new Set(['discovered','queued','matching','case_snapshot','schema_loading','image_uploading','ocr_running','ai_suggesting','dispute_review','validating','importing','verifying']);
 function taskReportGroups(task) {
@@ -32,11 +32,12 @@ function reportProgressText(task) {
   const suggestionsFinalized = task.ai_status === 'completed' || ['validating','importing','verifying','succeeded','succeeded_with_issues'].includes(task.stage || task.status);
   const failed = groups.filter(group => (groupRuns.get(group.id) || []).some(run => run.status === 'failed')).length;
   const index = groups.findIndex(group => (groupRuns.get(group.id) || []).some(run => run.status === 'running'));
-  const runningRun = (task.ai_runs || []).find(run => ['route_forms','route_fields','suggest'].includes(run.phase) && run.status === 'running');
+  const runningRun = (task.ai_runs || []).find(run => ['route_forms','route_fields','suggest','dispute'].includes(run.phase) && run.status === 'running');
   let text = suggestionsFinalized ? `报告建议进度：已完成 ${completed}/${groups.length} 份${failed ? `，失败 ${failed} 份` : ''}。` : `报告建议进度：已完成建议批次涉及 ${completedBatchReports}/${groups.length} 份${failed ? `，失败 ${failed} 份` : ''}。`;
   if (activeTaskStatuses.has(task.status)) {
     const activeReports = runningRun?.input?.reports;
-    if (runningRun?.phase === 'route_forms') text += '正在根据 OCR 识别可能相关的完整表单。';
+    if (runningRun?.phase === 'dispute') text += `正在进行第 ${runningRun.round_no} 轮智能复核，核对 ${Object.keys(runningRun.input?.fields || {}).length} 个字段。`;
+    else if (runningRun?.phase === 'route_forms') text += '正在根据 OCR 识别可能相关的完整表单。';
     else if (runningRun?.phase === 'route_fields') text += '正在完整表单中召回候选字段，随后会加载候选字段的选项进行详细匹配。';
     else if (activeReports?.length > 1) {
       const activePages = [...new Set(activeReports.flatMap(report => report.pages || []))].sort((a,b)=>a-b);
@@ -62,36 +63,37 @@ function renderAIProgress(task) {
     history.innerHTML = (task.ai_runs || []).map(run => `<details data-run-id="${run.id}" ${opened.has(String(run.id)) ? 'open' : ''}><summary>${esc(reportRunLabel(run, groups))}</summary><pre style="white-space:pre-wrap">${esc(run.output == null ? run.error_json || '' : jsonText(run.output))}</pre></details>`).join('');
   }
 }
-const outcomeLabels = {review:'待复核', reject:'拒绝写入', auto:'允许自动写入', consistent:'与已有值一致', duplicate:'重复证据', adjudicated:'沿用人工裁决'};
+const outcomeLabels = {review:'未写入', reject:'拒绝写入', auto:'允许自动写入', consistent:'与已有值一致', duplicate:'重复证据', adjudicated:'沿用人工裁决'};
 function reviewItem(issue, task) {
-  const {id, payload, status} = issue;
+  const {payload} = issue;
   const item = payload.candidate || {};
   const bound = Boolean(payload.candidate_id);
-  const pages = bound ? item.report_pages : task.images.map(image=>image.page);
   const label = item.field_label || issue.field_id || issue.issue_code;
   const evidence = bound ? `<p>候选 #${payload.candidate_id} · 目标 ${esc(item.instance_id==='scalar'?'单值字段':item.instance_id)} · ${esc(item.form_code)} / ${esc(item.field_id)}</p>
     <p>已有值　${esc(jsonText(item.current_value) || '空')}<br>建议值　${esc(jsonText(item.proposed_value))} · ${Math.round((item.confidence||0)*100)}%</p>
     <p>来源报告　${esc(item.source_report)} · ${esc(item.report_title)}</p>
+    ${item.smart_review?.rounds ? `<details><summary>查看智能复核建议</summary><pre style="white-space:pre-wrap">${esc(jsonText(item.smart_review.rounds))}</pre></details>` : ''}
+    ${(item.notices||[]).map(n=>`<p>${esc(n.message)}</p>`).join('')}
     <p>原引文页　${esc(item.source_page ?? '缺失')}</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(item.source_text || '无引文')}</pre>` : '';
-  const controls = status==='open' ? `
-    <label>证据页 <select id="page_${id}">${pages.map(n=>`<option value="${n}" ${n===issue.source_page?'selected':''}>第 ${n} 页</option>`).join('')}</select></label>
-    <div class="toolbar">
-      ${bound && item.disposition!=='reject' ? `<button class="button primary" onclick="actIssue(${id},'confirm')">确认此候选并回读</button>` : ''}
-      <button class="button" onclick="editIssue(${id})">更正</button>
-      ${bound ? `<button class="button" onclick="actIssue(${id},'leave_blank')">留空并保留已有值</button>` : ''}
-      ${!bound && payload.resolved_by_rule ? `<button class="button" onclick="actIssue(${id},'acknowledge')">确认提示</button>` : ''}
-      ${!bound && ['attachment_failed','mapping_ambiguous'].includes(issue.issue_code)?`<button class="button" onclick="linkIssue(${id})">选择子表单关联图片</button>`:''}
-    </div><div id="edit_${id}"></div>` : '';
   return `<details style="overflow-wrap:anywhere"><summary>${esc(label)} · ${esc(payload.message || issue.issue_code)}</summary>
-    ${evidence}${controls}
+    ${evidence}
     ${issue.resolution ? `<p>${esc(issue.resolved_by)} · ${esc(issue.resolved_at)} · CRF ${esc(issue.resolution.schema_version)} · ${esc(issue.resolution.action)}</p>` : ''}
     <details><summary>审计明细</summary><pre style="white-space:pre-wrap">${esc(jsonText(issue.resolution || payload))}</pre></details></details>`;
 }
+function reportPanel(task) {
+  const m=task.matching_counts;
+  if(!m?.candidates)return '';
+  return `<div class="drawer-status"><strong>${m.candidates} 条候选 · 涉及 ${m.matched_fields} 个字段</strong>
+    <p>本轮未写入 ${m.open_candidates} 条 · 累计回读核验 ${m.verified} 个字段实例</p>
+    <p>患者按文件夹归档，数据审核在专病库完成。</p>
+    ${!activeTaskStatuses.has(task.status) && task.ocr ? '<button class="button" onclick="retryCurrent(&quot;retry-saved&quot;)">用已有识别结果自动补空</button>' : ''}</div>`;
+}
+
 function reviewQueue(task) {
   const open = task.issues.filter(x=>x.status==='open');
   const history = task.issues.filter(x=>x.status!=='open');
-  return `<h4>待处理问题（${open.length}）</h4>${open.length ? `<label>操作者 <input id="reviewOperator" value="${esc((typeof account!=='undefined' && account?.username) || config.auth_username || '')}" placeholder="填写姓名或工号"></label>` : ''}
-    ${open.map(x=>reviewItem(x,task)).join('')}
+  return `<details><summary>导入提示与未写入原因（${open.length}）</summary>
+    ${open.map(x=>reviewItem(x,task)).join('')}</details>
     <details><summary>处理记录与历史问题（${history.length}）</summary>${history.map(x=>reviewItem(x,task)).join('')}</details>
     <details><summary>各轮候选与证据（${task.assessments.length}）</summary>${task.assessments.map(x=>`<details><summary>第 ${x.round_no} 轮 · #${x.id} · ${esc(x.candidate.field_label)} · ${esc(outcomeLabels[x.disposition])}</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(jsonText(x.candidate))}</pre></details>`).join('')}</details>`;
 }
@@ -115,6 +117,7 @@ openTask = async function(id) {
     <details><summary>图片证据与表单关联（${(task.images||[]).length} 页）</summary>${(task.images||[]).map(x=>`<p>第 ${x.page} 页 · ${esc(x.status)} · ${esc(x.metadata.file_key)}<br>表单：${esc(x.form_codes.join(', ')||'对象已保存，表单关联待确认')}</p>`).join('')}</details>
     <details><summary>写入批次记录</summary><div id="writeBatchHistory"></div></details>
     ${(task.coverage||[]).length ? `<details><summary>主题覆盖记录</summary>${task.coverage.map(c=>`<p>${esc(c.report_id)} · ${esc(c.topic)} · ${esc(({covered:"已提取",missing:"待补查",no_evidence:"未见触发证据"})[c.status])} · 缺项 ${esc(c.missing.join(", ")||"无")}</p>`).join("")}</details>` : ""}
+    ${reportPanel(task)}
     ${reviewQueue(task)}
     <h4>字段建议与实际保存值</h4>${(task.fields||[]).map(x=>{
       const p=JSON.parse(x.proposal_json||'{}'); const d=fields.find(f=>f.field_id===x.field_id);
@@ -139,8 +142,7 @@ async function refreshAIProgress() {
     if (!summary || current?.id !== id || summary.updated_at === current.updated_at) return;
     const task = await api('/api/tasks/' + id);
     if (current?.id !== id || !document.getElementById('drawer').classList.contains('open')) return;
-    // Keep any manual correction controls intact while updating progress.
-    if (!activeTaskStatuses.has(task.status) && !document.querySelector('#reviewPanel .review-pick')) {
+    if (!activeTaskStatuses.has(task.status)) {
       await openTask(id);
     } else {
       current = task;
@@ -155,37 +157,32 @@ async function refreshAIProgress() {
 }
 setInterval(refreshAIProgress, 30000);
 
-async function reevaluateCurrent(){try{await api(`/api/tasks/${current.id}/re-evaluate`,{method:'POST'});await openTask(current.id);await load()}catch(e){alert(e.message)}}
-async function recheckCurrent(){try{await api(`/api/tasks/${current.id}/recheck`,{method:'POST'});await openTask(current.id);await load()}catch(e){alert(e.message)}}
-async function actIssue(id,action,extra={}) {
-  const issue = current.issues.find(x=>x.id===id);
-  const operator_id = document.getElementById('reviewOperator').value.trim();
-  if (!operator_id) return alert('请填写操作者');
-  const source_page = Number(document.getElementById('page_'+id).value) || null;
-  const item = issue.payload.candidate;
-  const body = {action, operator_id, expected_value:item?.current_value, candidate_id:issue.payload.candidate_id, instance_id:item?.instance_id, source_page, ...extra};
-  try {
-    await api(`/api/tasks/${current.id}/issues/${id}/resolve`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    await openTask(current.id);
-    document.getElementById('reviewOperator')?.setAttribute('value',operator_id);
-    await load();
-  } catch(e) { alert('处理未完成：'+e.message); }
-}
-function linkIssue(id){const target=document.getElementById('edit_'+id);const forms=[...new Set(current.field_definitions.map(x=>x.form_code))];target.innerHTML=`<label>子表单 <select id="link_${id}">${forms.map(code=>`<option value="${esc(code)}">${esc(code)}</option>`).join('')}</select></label><button class="button" onclick="actIssue(${id},'link_image',{form_code:document.getElementById('link_${id}').value})">保存图片关联</button>`}
-function editIssue(id){const issue=current.issues.find(x=>x.id===id);const fields=current.field_definitions||[];document.getElementById('edit_'+id).innerHTML=`<select id="field_${id}" ${issue.payload.candidate_id && fields.some(x=>x.field_id===issue.field_id)?"disabled":""} onchange="editControls(${id})" style="max-width:100%">${fields.map((x,i)=>`<option value="${i}" ${x.field_id===issue.field_id?'selected':''}>${esc(x.form_path.join(' / '))} (${esc(x.field_id)})</option>`).join('')}</select><div id="controls_${id}"></div>`;editControls(id)}
-function editControls(id){const fields=current.field_definitions;const chosen=fields[Number(document.getElementById('field_'+id).value)];if(!chosen)return;const issue=current.issues.find(x=>x.id===id);const group=!issue.payload.candidate_id && chosen.repeat_group?fields.filter(x=>x.repeat_group===chosen.repeat_group):[chosen];document.getElementById('controls_'+id).innerHTML=`${chosen.repeat_group?'<p class="hint">按目标实例保存，提交前请核对编号和证据页。勾选本次有证据的字段。</p>':''}`+group.map(x=>{
- const index=fields.indexOf(x),key=`value_${id}_${index}`;const proposal=issue.payload.candidate;let value=proposal?.field_id===x.field_id?(proposal.final_value??proposal.proposed_value):null;if(value&&typeof value==='object'&&!Array.isArray(value))value=value.value;
- const multi=['checkbox','multiselect','multi_select','select-multiple','select_multiple','multiple_select'].includes(x.show_type);
- let control;
- if(x.options?.length){const picked=multi?String(value??'').split(','):[String(value??'')];control=`<select id="${key}" ${multi?'multiple':''}>${!multi?'<option value="">请选择</option>':''}${x.options.map(o=>`<option value="${esc(o.key)}" ${picked.includes(o.key)?'selected':''}>${esc(o.label)}</option>`).join('')}</select>`}
- else if(x.data_type==='boolean')control=`<select id="${key}"><option value="true" ${value===true?'selected':''}>true</option><option value="false" ${value===false?'selected':''}>false</option></select>`;
- else {const type=x.data_type==='number'?'number':x.data_type==='date'?'date':x.data_type==='date-time'?'datetime-local':'text';control=`<input id="${key}" type="${type}" ${type==='number'?'step="any"':''} ${type==='datetime-local'?'step="1"':''} value="${esc(type==='datetime-local'?String(value??'').replace(' ','T'):String(value??''))}">`}
- return `<div class="field"><label><input class="review-pick" type="checkbox" data-index="${index}" ${x===chosen?'checked':''}> ${esc(x.label)} ${x.required==='Y'?'（必填）':''}</label>${control}</div>`;
- }).join('')+`<button class="button primary" onclick="saveIssue(${id})">校验、保存并回读</button>`}
-async function saveIssue(id){const rows=[];for(const pick of document.querySelectorAll(`#controls_${id} .review-pick:checked`)){const index=Number(pick.dataset.index),d=current.field_definitions[index],el=document.getElementById(`value_${id}_${index}`);let value=el.multiple?Array.from(el.selectedOptions).map(x=>x.value):el.value;if(d.data_type==='number'){if(value===''){alert('数值不能为空');return}value=Number(value)}if(d.data_type==='boolean')value=value==='true';if(d.data_type==='date-time'){value=value.replace('T',' ');if(value.length===16){alert('日期时间需要完整到秒的证据');return}}rows.push({form_code:d.form_code,field_id:d.field_id,value})}await actIssue(id,'save',{fields:rows})}
-
 const originalLoadConfig=loadConfig;
-loadConfig=async function(){await originalLoadConfig();document.getElementById('configForm').insertAdjacentHTML('afterbegin',`<div class="toolbar"><button class="button" onclick="testLLM()">保存并测试 LLM 连接</button><span class="hint" style="margin:0">测试仅发送合成文本。</span></div>`);document.getElementById('cfg_llm_api_key').insertAdjacentHTML('afterend','<label style="width:auto"><input id="clearLLMKey" type="checkbox">清除密钥</label>');document.getElementById('cfg_llm_context_length').parentElement.insertAdjacentHTML('afterend',`<div class="field"><label>启用 LLM 思考模式</label><input id="cfg_llm_enable_thinking" type="checkbox" ${config.llm_enable_thinking?'checked':''}><span class="hint">默认关闭可减少长推理等待；部分模型关闭思考后识别质量可能降低。</span></div>`);document.getElementById('configForm').insertAdjacentHTML('beforeend',`<div class="field"><label>独立复核轮数（1–3）</label><input id="cfg_llm_dispute_rounds" type="number" min="1" max="3" value="${config.llm_dispute_rounds}"></div><div class="field"><label>LLM 超时（秒）</label><input id="cfg_llm_timeout_sec" type="number" min="5" max="3600" value="${config.llm_timeout_sec}"></div>`)};
+function thinkingConfig(c) {
+  const mode = c.llm_thinking_mode || (c.llm_enable_thinking ? 'deep' : 'off');
+  const toggle = (key, label) => `<label style="width:auto"><input type="checkbox" id="cfg_${key}" ${c[key] !== false ? 'checked' : ''}> ${label}</label>`;
+  return `<div class="field"><label for="cfg_llm_thinking_mode">思考策略</label>
+    <select id="cfg_llm_thinking_mode" onchange="document.getElementById('smartReviewOptions').hidden=this.value!=='smart'">
+    ${[['off','极速 · 全程关闭'],['smart','智能 · 仅复核疑点'],['deep','深度 · 全程开启']].map(([key,label])=>`<option value="${key}" ${mode===key?'selected':''}>${label}</option>`).join('')}</select></div>
+    <div id="smartReviewOptions" ${mode==='smart'?'':'hidden'}>
+      <p class="hint">首次匹配关闭思考。复核只发送相关字段和原页片段，证据不足或超出预算时保留人工核对提示。</p>
+      <div class="field"><label for="cfg_llm_review_effort">复核强度</label><select id="cfg_llm_review_effort">
+        <option value="low" ${c.llm_review_effort==='low'?'selected':''}>Low · 轻量</option>
+        <option value="high" ${c.llm_review_effort!=='low'?'selected':''}>High · 深入</option></select>
+        <span class="hint">仅支持开关的服务使用模型默认强度。</span></div>
+      <div class="field"><label for="cfg_llm_review_budget_min">每次匹配的复核预算（分钟）</label><input id="cfg_llm_review_budget_min" type="number" min="0" max="1440" value="${c.llm_review_budget_min ?? 15}"><span class="hint">0 表示只标记疑点。</span></div>
+      <div class="field"><label for="cfg_llm_dispute_rounds">每批复核轮数（1–3）</label><input id="cfg_llm_dispute_rounds" type="number" min="1" max="3" value="${c.llm_dispute_rounds || 1}"></div>
+      <div class="field"><label>复核范围</label>${toggle('llm_review_conflicts','冲突候选')}${toggle('llm_review_objects','多对象归属')}${toggle('llm_review_coverage','原文漏填检查')}</div>
+    </div>`;
+}
+loadConfig=async function(){
+  await originalLoadConfig();
+  const form=document.getElementById('configForm');
+  form.insertAdjacentHTML('afterbegin',`<div class="toolbar"><button class="button" onclick="testLLM()">保存并测试 LLM 连接</button><span class="hint" style="margin:0">测试仅发送合成文本。</span></div>`);
+  document.getElementById('cfg_llm_api_key').insertAdjacentHTML('afterend','<label style="width:auto"><input id="clearLLMKey" type="checkbox">清除密钥</label>');
+  document.getElementById('cfg_llm_context_length').parentElement.insertAdjacentHTML('afterend',thinkingConfig(config));
+  form.insertAdjacentHTML('beforeend',`<div class="field"><label>LLM 超时（秒）</label><input id="cfg_llm_timeout_sec" type="number" min="5" max="3600" value="${config.llm_timeout_sec}"></div>`);
+};
 const originalSaveConfig=saveConfig;
 saveConfig=async function(showAlert=true){if(document.getElementById('clearLLMKey')?.checked){await api('/api/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({llm_api_key:''})})}await originalSaveConfig(showAlert);const input=document.getElementById('cfg_llm_api_key');if(input){input.value='';input.placeholder=config.llm_api_key_configured?'已配置；留空保持不变':'未配置'}};
 async function testLLM(){try{await saveConfig(false);const result=await api('/api/llm/test',{method:'POST'});alert(result.message)}catch(e){alert('LLM 连接失败：'+e.message)}}

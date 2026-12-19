@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 
 from .adapters import AdapterError, OCRAdapter
@@ -11,13 +12,14 @@ from .crf import resolve_position, FieldDependencyError, canonical_json, digest,
 from .db import now
 from .decisions import assess, outcomes, hold, problem_for
 from .reports import report_groups, reconcile_candidates, numbered_lab_candidates
+from .row_mapping import assess_report, profile_for
 from .token_budget import estimate_text_tokens
 from .write_plan import candidate_key, plan_write_batches, row_key, target_key
 
 
 _MULTI_SELECT_TYPES = {"checkbox", "multiselect", "multi_select", "select-multiple", "select_multiple", "multiple_select", "select-multi"}
 _LARGE_FORM_FIELD_THRESHOLD = 500
-_PROMPT_VERSION = "crf-instance-v9"
+_PROMPT_VERSION = "crf-folder-v11"
 _SUGGEST_INVALID_OUTPUT_RETRIES = 3
 _CASE_WRITE_LOCKS = [threading.RLock() for _ in range(64)]
 
@@ -81,15 +83,18 @@ class Pipeline:
         self.repo.save_event("schema.fetched", {"version_number": snapshot["version_number"], "snapshot_hash": snapshot["snapshot_hash"]}, task_id)
 
     def ai_run(self, task_id, client, phase, round_no, inputs):
+        started = time.monotonic()
+        version = f"{_PROMPT_VERSION}/{client.mode}/{client.effort(phase)}"
         serialized = canonical_json(inputs)
         cacheable = phase in {"group_reports", "route_forms", "route_fields", "suggest"}
         with self.repo.connection() as c:
-            cached = c.execute("SELECT id,output_json FROM ai_runs WHERE task_id=? AND phase=? AND round_no=? AND provider=? AND model=? AND prompt_version=? AND input_json=? AND status='completed' ORDER BY id DESC LIMIT 1", (task_id, phase, round_no, client.s.llm_provider, client.s.llm_model, _PROMPT_VERSION, serialized)).fetchone() if cacheable else None
+            cached = c.execute("SELECT id,output_json FROM ai_runs WHERE task_id=? AND phase=? AND round_no=? AND provider=? AND model=? AND prompt_version=? AND input_json=? AND status='completed' ORDER BY id DESC LIMIT 1", (task_id, phase, round_no, client.s.llm_provider, client.s.llm_model, version, serialized)).fetchone() if cacheable else None
             if cached:
                 self.repo.save_event("ai." + phase + ".reused", {"run_id": cached["id"], "report": inputs.get("report")}, task_id)
                 return json.loads(cached["output_json"])
-            row = c.execute("INSERT INTO ai_runs(task_id,phase,round_no,provider,model,prompt_version,input_json,status,created_at) VALUES(?,?,?,?,?,?,?,'running',?)", (task_id, phase, round_no, client.s.llm_provider, client.s.llm_model, _PROMPT_VERSION, serialized, now()))
+            row = c.execute("INSERT INTO ai_runs(task_id,phase,round_no,provider,model,prompt_version,input_json,status,created_at) VALUES(?,?,?,?,?,?,?,'running',?)", (task_id, phase, round_no, client.s.llm_provider, client.s.llm_model, version, serialized, now()))
             run_id = row.lastrowid
+        stats = {"run_id": run_id, "mode": client.mode, "effort": client.effort(phase)}
         try:
             output = client.propose(phase, inputs)
             if phase == "group_reports":
@@ -97,10 +102,12 @@ class Pipeline:
         except LLMError as exc:
             with self.repo.connection() as c:
                 c.execute("UPDATE ai_runs SET status='failed',error_json=? WHERE id=?", (canonical_json({"code": exc.code, "message": str(exc)}), run_id))
+            self.repo.save_event("ai." + phase + ".failed", {**stats, "code": exc.code,
+                "elapsed_ms": round((time.monotonic() - started) * 1000), "usage": client.last_usage}, task_id)
             raise
         with self.repo.connection() as c:
             c.execute("UPDATE ai_runs SET status='completed',output_json=? WHERE id=?", (canonical_json(output), run_id))
-        self.repo.save_event("ai." + phase + ".completed", {"run_id": run_id, "candidate_count": len(output.get("candidates", [])), "report": inputs.get("report"), "reports": inputs.get("reports"), "usage": client.last_usage}, task_id)
+        self.repo.save_event("ai." + phase + ".completed", {**stats, "elapsed_ms": round((time.monotonic() - started) * 1000), "candidate_count": len(output.get("candidates", [])), "report": inputs.get("report"), "reports": inputs.get("reports"), "usage": client.last_usage}, task_id)
         return output
 
     def compact_field_catalog(self, snapshot):
@@ -122,6 +129,7 @@ class Pipeline:
                     metadata["multiple"] = str(field.get("show_type") or "").lower() in _MULTI_SELECT_TYPES
             if field.get("repeat_group"):
                 metadata["repeat_group"] = group_alias[field["repeat_group"]]
+                metadata["record_name"] = field["form_path"][0]
             for key in ("policy", "key_fields", "fact_fields", "match", "projection_only"):
                 if key in field:
                     metadata[key] = field[key]
@@ -285,11 +293,14 @@ class Pipeline:
             detail_work.append(make_work(pending))
         return [(item["units"], item["inputs"], "suggest") for item in detail_work]
 
-    def route_forms(self, task_id, client, snapshot, pages, groups, form_index, all_form_codes):
+    def route_forms(self, task_id, client, snapshot, pages, groups, form_index, all_form_codes, uncertain=None):
         """Route reports independently; uncertain routing expands to all forms."""
         selected = {group["id"]: list(all_form_codes) for group in groups}
         if len(all_form_codes) <= 1:
             return selected
+        if uncertain is None:
+            uncertain = set()
+        uncertain.update(selected)
         context = int(getattr(client.s, "llm_context_length", 262144))
         budget = context - output_token_budget(context) - min(CONTEXT_SAFETY_TOKENS, max(1024, context // 64))
         page_text = {page["page"]: page for page in pages}
@@ -318,6 +329,7 @@ class Pipeline:
             codes = route.get("form_codes") or []
             if any(code not in all_form_codes for code in codes) or not codes:
                 continue
+            uncertain.discard(group["id"])
             selected[group["id"]] = list(dict.fromkeys(codes))
         self.repo.save_event("forms.routed", {"report_count": len(groups), "selected_form_counts": {key: len(value) for key, value in selected.items()}}, task_id)
         return selected
@@ -369,7 +381,8 @@ class Pipeline:
         all_form_codes = list(form_index)
         results_by_report = {group["id"]: {"group": group, "candidates": [], "issues": []} for group in groups}
         problems = []
-        selected_forms = self.route_forms(task_id, client, snapshot, pages, groups, form_index, all_form_codes)
+        uncertain_routes = set()
+        selected_forms = self.route_forms(task_id, client, snapshot, pages, groups, form_index, all_form_codes, uncertain_routes)
 
         def run_batches(batches, *, allow_empty_retry=True):
             pending = list(batches)
@@ -543,6 +556,47 @@ class Pipeline:
                         problems.append({"code": "coverage_missing", "report": group, **entry,
                                          "message": "已检查主题，仍有字段缺少证据 " + entry["topic"]})
 
+        if client.mode == "smart":
+            from .smart_review import review
+            review(self, task_id, client, snapshot, fields, prompt_fields, current, pages, groups,
+                   results_by_report, problems, uncertain_routes)
+        self._save_proposals(task_id, snapshot, pages, groups, results_by_report)
+        return self._assess_reports(task_id, snapshot, current, pages, groups, results_by_report, problems)
+
+    @staticmethod
+    def _input_key(snapshot, pages, groups):
+        return digest([snapshot["snapshot_hash"], snapshot["version_number"], snapshot.get("form_id"),
+                       compact_ocr({"pages":pages}), groups])
+
+    def _save_proposals(self, task_id, snapshot, pages, groups, proposals):
+        key = self._input_key(snapshot, pages, groups)
+        with self.repo.connection() as c:
+            c.execute("""INSERT INTO saved_proposals(task_id,input_hash,proposals_json) VALUES(?,?,?)
+                ON CONFLICT(task_id) DO UPDATE SET input_hash=excluded.input_hash,proposals_json=excluded.proposals_json""",
+                      (task_id, key, canonical_json(proposals)))
+
+    def _load_proposals(self, task_id, snapshot, pages, groups):
+        from .saved_inputs import restore_proposals
+        with self.repo.connection() as c:
+            cached = c.execute("SELECT * FROM saved_proposals WHERE task_id=?", (task_id,)).fetchone()
+            if cached:
+                if self._input_key(snapshot, pages, groups) != cached["input_hash"]:
+                    raise AdapterError("saved_inputs_changed", "原始 OCR、分组或模板发生变化，请重试匹配")
+                return json.loads(cached["proposals_json"])
+            runs = [dict(input=json.loads(r[0]), output=json.loads(r[1])) for r in c.execute(
+                """SELECT input_json,output_json FROM ai_runs WHERE task_id=? AND phase='suggest'
+                   AND status='completed' ORDER BY id""", (task_id,))]
+            prior = [json.loads(r[0]) for r in c.execute(
+                """SELECT candidate_json FROM candidate_assessments WHERE task_id=? AND
+                   round_no=(SELECT max(round_no) FROM candidate_assessments WHERE task_id=?) ORDER BY id""",
+                (task_id, task_id))]
+        proposals = restore_proposals(snapshot, pages, groups, runs, prior)
+        self._save_proposals(task_id, snapshot, pages, groups, proposals)
+        return proposals
+
+    def _assess_reports(self, task_id, snapshot, current, pages, groups, results_by_report, problems):
+        fields = field_index(snapshot)
+        profile = profile_for(snapshot, fields)
         items = []
         positions = self.current_occurrences(task_id)
         page_text = {page["page"]: page["text"] for page in pages}
@@ -553,13 +607,19 @@ class Pipeline:
                     target = note.get("field_id")
                 else:
                     code, _, target = note.partition(":")
-                if code in {"missing", "field_uncertain"} and target:
-                    problems.append({"code": code, "report": group, "field_id": target,
-                                     "severity": "info" if code == "missing" else "warning",
-                                     "notice": note, "resolved_by_rule": code == "missing",
-                                     "message": "字段缺少证据" if code == "missing" else "字段需复核"})
-            items.extend(assess(fields, current, results_by_report[group["id"]],
-                                self.s.confidence_threshold, page_text, group, positions))
+                if code in {"missing", "field_uncertain", "ocr_uncertain"}:
+                    self.repo.save_event("report.notice", {"report_id": group["id"], "field_id": target,
+                                                          "code": code}, task_id)
+            items.extend(assess_report(fields, current, results_by_report[group["id"]],
+                                       self.s.confidence_threshold, page_text, group, positions, profile))
+        # Re-evaluation must not recreate a cleared value, or add a detail
+        # record for a measurement already written to the original form.
+        with self.repo.connection() as c:
+            prior = [json.loads(r[0]) for r in c.execute(
+                "SELECT proposal_json FROM field_candidates WHERE task_id=? AND decision='verified' AND proposal_json IS NOT NULL",
+                (task_id,))]
+        from .row_mapping import protect_prior_writes
+        protect_prior_writes(fields, items, prior, current, positions)
         self.record_assessments(task_id, snapshot, items)
         final, blocked = outcomes(items)
         self.update(task_id, "ai_suggesting", "ai_suggesting", ai_status="completed")
@@ -1061,20 +1121,27 @@ class Pipeline:
             if mode == "write":
                 self.retry_write(task_id, task)
                 return
-            self.current_occurrences(task_id)
-            if mode not in {"full", "matching"}:
+            saved_positions = self.current_occurrences(task_id)
+            if mode not in {"full", "matching", "saved"}:
                 raise AdapterError("retry_mode_invalid", "未知重试方式")
+            if mode == "saved" and not (task.get("case_id") and task.get("report_groups_json")):
+                raise AdapterError("saved_inputs_missing", "没有原始任务信息，请重试匹配")
             self.stage(task_id, "matching")
             project = self.business.match_disease(task["disease_dir"])
             if not project or not project.get("code"):
                 raise AdapterError("patient_lookup_ambiguous", "专病库未精确匹配")
             patient = self.business.patient(str(project["code"]), task["patient_no"], project)
+            if patient is None and task.get("case_id"):
+                raise AdapterError("patient_lookup_ambiguous", "原任务病例已无法匹配，已停止重试")
             if patient is None:
                 patient = self.business.create_patient(task["patient_no"], project)
                 self.repo.save_event("case.created", {"case_id": patient.get("id") or patient.get("case_id")}, task_id)
             case_id = patient.get("case_id") or patient.get("id")
             if not case_id:
                 raise AdapterError("patient_lookup_ambiguous", "病例未返回 ID")
+            if task.get("case_id") and (str(case_id) != task["case_id"] or
+                                        task.get("disease_id") and str(project["code"]) != task["disease_id"]):
+                raise AdapterError("patient_lookup_ambiguous", "病例或项目已改变，已停止重试")
             self.update(task_id, "case_snapshot", "case_snapshot", case_id=str(case_id), patient_id=str(case_id), disease_id=str(project["code"]))
             current = self.business.current_case(str(case_id), project, strict=True)
             with self.repo.connection() as c:
@@ -1082,7 +1149,7 @@ class Pipeline:
                 c.execute("UPDATE tasks SET case_snapshot_at=(SELECT read_at FROM case_snapshots WHERE task_id=?) WHERE id=?", (task_id, task_id))
             self.stage(task_id, "schema_loading")
             pages, images = [], []
-            if mode == "matching":
+            if mode in {"matching", "saved"}:
                 with self.repo.connection() as c:
                     row = c.execute("SELECT text,pages_json FROM ocr_results WHERE task_id=?", (task_id,)).fetchone()
                     image_rows = c.execute("SELECT * FROM task_images WHERE task_id=? ORDER BY page", (task_id,)).fetchall()
@@ -1120,14 +1187,26 @@ class Pipeline:
                 raise AdapterError("ocr_empty", "OCR 未获得有效文本，原图对象已保留")
             self.stage(task_id, "schema_loading")
             snapshot = self.business.crf_snapshot(project)
+            if mode == "saved":
+                if (task["schema_hash"], task["schema_version"]) != (snapshot["snapshot_hash"], snapshot["version_number"]):
+                    raise AdapterError("schema_changed", "模板已改变，请重试匹配")
+                groups = json.loads(task["report_groups_json"])
+                saved = self._load_proposals(task_id, snapshot, pages, groups)
             self.store_snapshot(task_id, snapshot)
-            client = LLMClient(self.s)
+            client = None if mode == "saved" else LLMClient(self.s)
             for evaluation in range(2):
                 # Record once per matching attempt, not for each report/batch
                 # or a re-evaluation caused by a changed CRF.
                 started = {"matching_started_at": now()} if evaluation == 0 else {}
                 self.stage(task_id, "ai_suggesting", ai_status="running", **started)
-                if len(pages) == 1:
+                if (saved_positions or mode == "saved") and task.get("report_groups_json"):
+                    # A prompt upgrade must not assign new report-based row
+                    # identities to pages already linked to verified writes.
+                    groups = json.loads(task["report_groups_json"])
+                    prior_pages = sorted(n for group in groups for n in group["pages"])
+                    if prior_pages != sorted(p["page"] for p in pages):
+                        raise AdapterError("report_group_ambiguous", "已写入任务的报告页码发生变化，请核对原图")
+                elif len(pages) == 1:
                     # A standalone image is already one complete evidence unit;
                     # report grouping adds no value and can misclassify sparse OCR.
                     groups = [{"id": "pages-1", "title": task["name"], "pages": [pages[0]["page"]], "uncertain": False}]
@@ -1141,18 +1220,25 @@ class Pipeline:
                 with self.repo.connection() as c:
                     c.execute("UPDATE tasks SET report_groups_json=? WHERE id=?", (canonical_json(groups), task_id))
                 self.repo.save_event("reports.grouped", {"count": len(groups), "groups": groups}, task_id)
-                final, problems = self.evaluate_reports(task_id, client, snapshot, current, pages, groups)
+                if mode == "saved":
+                    final, problems = self._assess_reports(task_id, snapshot, current, pages, groups, saved, [])
+                else:
+                    final, problems = self.evaluate_reports(task_id, client, snapshot, current, pages, groups)
                 latest = self.business.crf_snapshot(project)
                 if (latest["snapshot_hash"], latest["version_number"], latest.get("form_id")) == (snapshot["snapshot_hash"], snapshot["version_number"], snapshot.get("form_id")):
                     break
                 self.issue(task_id, "schema_changed", {"previous_hash": snapshot["snapshot_hash"], "snapshot_hash": latest["snapshot_hash"], "resolved_by_rule": evaluation == 0})
-                if evaluation:
+                if evaluation or mode == "saved":
                     raise AdapterError("schema_changed", "CRF 持续变化，停止写入")
                 snapshot = latest
                 self.store_snapshot(task_id, snapshot)
             with self.repo.connection() as c:
+                if mode != "saved":
+                    c.execute("""UPDATE review_issues SET status='superseded',updated_at=?
+                        WHERE task_id=? AND status='open' AND issue_code='smart_review_pending'""", (now(), task_id))
                 c.execute("""UPDATE review_issues SET status='superseded',updated_at=?
-                    WHERE task_id=? AND status='open' AND json_extract(payload_json,'$.candidate_id') IS NOT NULL""", (now(), task_id))
+                    WHERE task_id=? AND status='open' AND (json_extract(payload_json,'$.candidate_id') IS NOT NULL
+                    OR json_extract(payload_json,'$.notice') IS NOT NULL)""", (now(), task_id))
             for problem in problems:
                 self.issue(task_id, problem["code"], problem, severity=problem.get("severity", "warning"))
             self.stage(task_id, "validating", ai_status="completed")

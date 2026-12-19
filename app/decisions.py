@@ -1,4 +1,4 @@
-"""Conservative decision policy shared by automated and manual entry."""
+"""Map evidenced facts to their target. Patient routing belongs to the scanner."""
 from __future__ import annotations
 
 import json
@@ -40,6 +40,9 @@ MESSAGES = {
     "missing_fact": "缺少该记录要求的有效事实",
     "semantic_mismatch": "来源、概念、单位或原文与模板规则不一致",
     "projection_only": "兼容或派生字段仅供对照",
+    "ocr_uncertain": "原文识别有疑问",
+    "field_uncertain": "该字段的证据或映射需核对",
+    "missing": "缺少字段证据",
     "mapping_ambiguous": "字段不存在、归属不明或证据对应多个字段",
     "value_empty": "候选值为空",
     "type_invalid": "候选值不符合字段类型、单位或取值约束",
@@ -47,7 +50,7 @@ MESSAGES = {
     "value_conflict": "与已有值冲突，保留原值",
     "evidence_uncertain": "无法在指定页定位原文",
     "low_confidence": "低于置信度阈值",
-    "semantic_uncertain": "模型要求复核",
+    "semantic_uncertain": "模型未确定字段含义",
     "model_disagreement": "复核建议与初次建议不一致",
     "multiple_objects": "同一报告存在多个对象，无法确定目标",
     "cross_report_conflict": "不同报告的候选冲突，无法确定同一对象",
@@ -71,9 +74,42 @@ def problem_for(item):
             "message": "；".join(MESSAGES.get(code, code) for code in codes)}
 
 
+def locate_evidence(text, quote):
+    """Return a contiguous OCR span, preserving boundaries between tokens."""
+    if not quote:
+        return None
+    if quote in text:
+        return quote
+    # Ignore layout spaces around punctuation / CJK, never merge two
+    # alphanumeric tokens or split a number, sign or decimal across cells.
+    def tokens(value):
+        return list(re.finditer(r"[A-Za-z0-9]+(?:[.,][0-9]+)*|[^\s]", value))
+
+    wanted = tokens(quote)
+    if len(wanted) < 2:
+        return None
+    words = [m.group() for m in wanted]
+    actual = tokens(text)
+    for i, first in enumerate(actual):
+        if first.group() != words[0] or i + len(words) > len(actual):
+            continue
+        found = actual[i:i+len(words)]
+        if any(m.group() != word for m, word in zip(found, words)):
+            continue
+        if any((left.group() in "+-−.," or right.group() in ".,") and
+               (left.end() == right.start()) != (wanted[j].end() == wanted[j+1].start())
+               for j, (left, right) in enumerate(zip(found, found[1:]))):
+            continue
+        return text[first.start():found[-1].end()]
+    return None
+
+
 def issue_applies(reason, code, ref):
+    name = reason.get("code") if isinstance(reason, dict) else reason.partition(":")[0]
+    if name in {"identity_uncertain", "patient_identity_uncertain", "patient_mismatch", "identity_conflict"}:
+        return False
     if isinstance(reason, dict):
-        if reason.get("code") not in {"missing", "field_uncertain"} or not reason.get("field_id"):
+        if reason.get("code") not in {"missing", "field_uncertain", "ocr_uncertain"} or not reason.get("field_id"):
             return True
         return reason["field_id"] == code and (not reason.get("occurrence_id") or reason["occurrence_id"] == ref)
     # Only the documented, low-risk missing-field notice may narrow its scope.
@@ -89,7 +125,7 @@ def policy_checks(item, field, quote):
     spec = field.get("policy", {})
     if field.get("projection_only") or spec.get("role") == "derived":
         hold(item, "projection_only")
-    if field.get("repeat_group") and item.get("occurrence_id") and not field.get("match"):
+    if field.get("repeat_group") and item.get("occurrence_id") and not field.get("match") and item.get("mapped_by") != "ocr_row":
         # Unconfigured summaries cannot identify a cross-document object.
         hold(item, "missing_identity")
     if field.get("match") == "explicit":
@@ -158,7 +194,8 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
             error = "value_empty"
         elif candidate.get("outside_catalog"):
             error = "mapping_ambiguous"
-        item = {**candidate, "field_label": field.get("label", code), "repeat_group": parent,
+        item = {**candidate, "report_notices": proposal.get("issues", []),
+                "field_label": field.get("label", code), "repeat_group": parent,
                 "current_value": original, "final_value": value, "report_id": report if parent else "",
                 "source_report": report, "report_title": group.get("title"), "report_pages": group["pages"],
                 "occurrence_id": ref, "instance_id": (ref or report) if parent else "scalar", "disposition": "auto", "reasons": []}
@@ -169,29 +206,48 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
         shared = field.get("policy", {}).get("shared_evidence")
         peers = by_evidence[evidence_key(candidate)]
         ambiguous = len(peers) > 1 and not all(
-            (ref and slot(x) == slot(candidate)) or
+            x is candidate or (ref and slot(x) == slot(candidate)) or
+            (candidate.get("mapped_by") == "ocr_row" and x.get("mapped_by") == "ocr_row") or
+            (candidate.get("mapped_by") == "axis" and x.get("mapped_by") == "axis"
+             and fields.get(x["field_id"], {}).get("repeat_group") == parent
+             and candidate.get("layout") != x.get("layout")) or
+            (candidate.get("evidence_role") and x.get("evidence_role") == candidate["evidence_role"]) or
             (shared and fields.get(x["field_id"], {}).get("policy", {}).get("shared_evidence") == shared)
             for x in peers)
         if candidate.get("form_code") != field["form_code"] or ambiguous:
             hold(item, "mapping_ambiguous")
         if counts[slot(candidate)] > 1 and not ref:
             hold(item, "multiple_objects")
-        if group.get("uncertain"):
+        if group.get("uncertain") and candidate.get("mapped_by") != "ocr_row":
             hold(item, "report_group_ambiguous")
         quote = (candidate.get("source_text") or "").strip()
         if invalid_target:
             hold(item, "missing_identity")
         policy_checks(item, field, quote)
         page = candidate.get("source_page")
-        if not quote or (pages is not None and (page not in group["pages"] or quote not in pages.get(page, ""))):
+        evidence = quote if pages is None else (
+            locate_evidence(pages.get(page, ""), quote) if page in group["pages"] else None)
+        if not evidence:
             hold(item, "evidence_uncertain")
+        elif evidence != quote:
+            item["ocr_span"] = evidence
         if candidate.get("confidence", 0) < threshold:
             hold(item, "low_confidence")
-        if candidate.get("action", "review") == "review":
+        candidate_notes = candidate.get("issue_codes", [])
+        if (candidate.get("action", "review") == "review"
+                and (not candidate_notes or any(issue_applies(n, code, ref) for n in candidate_notes))):
             hold(item, "semantic_uncertain")
-        for reason in candidate.get("issue_codes", []) + proposal.get("issues", []):
+        for reason in candidate_notes + proposal.get("issues", []):
+            # Missing or uncertain LLM cells do not invalidate a result read
+            # independently from the current column of a configured table.
+            notice_code = reason["code"] if isinstance(reason, dict) else reason
+            if candidate.get("mapped_by") == "ocr_row" and notice_code in {"missing", "field_uncertain", "ocr_uncertain"}:
+                continue
             if issue_applies(reason, code, ref):
                 hold(item, reason["code"] if isinstance(reason, dict) else reason)
+                if isinstance(reason, dict):
+                    if reason not in item.get("notices", []):
+                        item.setdefault("notices", []).append(reason)
         for review in (reviewed or {}).get("candidates", []):
             if slot(review) == slot(candidate) and not same_value(field, value, review.get("proposed_value")):
                 hold(item, "model_disagreement")

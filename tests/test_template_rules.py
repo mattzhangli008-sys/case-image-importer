@@ -148,7 +148,7 @@ def test_notice_scope_and_unknown_risk():
     fields = {str(i): dict(field_id=str(i), form_code="g", data_type="number") for i in range(10)}
     items = [candidate(k, int(k), ref="") for k in fields]
     group = {"id":"doc", "pages":[1]}
-    for notice, count in [("missing:unreported", 10), ("identity_uncertain", 0), ("unknown", 0)]:
+    for notice, count in [("missing:unreported", 10), ("identity_uncertain", 10), ("unknown", 0)]:
         assessed = assess(fields, {}, dict(candidates=items, issues=[notice]), .75, None, group, {})
         accepted, _ = outcomes(assessed)
         assert len(build_changes(fields, accepted, {})[0]) == count
@@ -217,7 +217,7 @@ def test_semantics_and_scoped_notice():
     c = candidate("count",12,text="X Count 12",source_kind="sheet",assertion="given")
     for change in [dict(raw_value=11), dict(source_kind="note"), dict(source_text="X Other 12")]:
         assert not evaluate(snap, [[candidate("tag","X"),{**c,**change}]])[0]
-    for code, ok in [("missing",True),("identity_uncertain",False)]:
+    for code, ok in [("missing",True),("identity_uncertain",True)]:
         items = assess(fields,{},dict(candidates=[candidate("tag","X"),c],
                         issues=[dict(code=code,field_id="status")]),.75,None,dict(id="doc",pages=[1]),{})
         assert bool(outcomes(items)[0]) == ok
