@@ -10,16 +10,16 @@ from .adapters import AdapterError, OCRAdapter
 from .ai import CONTEXT_SAFETY_TOKENS, FIELD_ROUTE_PROMPT, LLMClient, LLMError, compact_ocr, output_token_budget, suggestion_system_prompt
 from .crf import resolve_position, FieldDependencyError, canonical_json, digest, field_index, normalize_fields, build_changes, required_fields_missing, same_value, validate_value, is_null_value
 from .db import now
-from .decisions import assess, outcomes, hold, problem_for
-from .reports import report_groups, reconcile_candidates, numbered_lab_candidates
-from .row_mapping import assess_report, profile_for
+from .decisions import outcomes, hold, problem_for
+from .reports import report_groups, reconcile_candidates, numbered_field_candidates
+from .row_mapping import assess_report, protect_prior_writes
 from .token_budget import estimate_text_tokens
 from .write_plan import candidate_key, plan_write_batches, row_key, target_key
 
 
 _MULTI_SELECT_TYPES = {"checkbox", "multiselect", "multi_select", "select-multiple", "select_multiple", "multiple_select", "select-multi"}
 _LARGE_FORM_FIELD_THRESHOLD = 500
-_PROMPT_VERSION = "crf-folder-v11"
+_PROMPT_VERSION = "crf-template-v12"
 _SUGGEST_INVALID_OUTPUT_RETRIES = 3
 _CASE_WRITE_LOCKS = [threading.RLock() for _ in range(64)]
 
@@ -129,7 +129,9 @@ class Pipeline:
                     metadata["multiple"] = str(field.get("show_type") or "").lower() in _MULTI_SELECT_TYPES
             if field.get("repeat_group"):
                 metadata["repeat_group"] = group_alias[field["repeat_group"]]
-                metadata["record_name"] = field["form_path"][0]
+            scope = field["form_path"][:-1]
+            if scope:
+                metadata["record_name"] = " / ".join(scope)
             for key in ("policy", "key_fields", "fact_fields", "match", "projection_only"):
                 if key in field:
                     metadata[key] = field[key]
@@ -150,8 +152,9 @@ class Pipeline:
             code = field["form_code"]
             name = (field.get("form_path") or [field["label"]])[0]
             form = forms.setdefault(code, {"name": name, "fields": []})
-            if field["label"] not in form["fields"]:
-                form["fields"].append(field["label"])
+            label = " / ".join(field["form_path"][1:]) or field["label"]
+            if label not in form["fields"]:
+                form["fields"].append(label)
         return forms
 
     def _input_budget(self, client):
@@ -230,7 +233,7 @@ class Pipeline:
                 flush_pending()
                 route_index = {}
                 for fid, metadata in form_fields.items():
-                    route_index[fid] = {key: value for key, value in metadata.items() if key in {"label", "data_type", "unit", "repeat_group", "multiple", "depend_on"}}
+                    route_index[fid] = {key: value for key, value in metadata.items() if key in {"label", "record_name", "data_type", "unit", "repeat_group", "multiple", "depend_on"}}
                 route_inputs = make_inputs([unit], route_index, route=True)
                 if size([unit], route=True, field_catalogs=route_index) > input_budget:
                     raise LLMError("ai_context_exceeded", f"表单 {form_code} 的轻量字段索引已超过模型上下文输入预算")
@@ -528,10 +531,10 @@ class Pipeline:
             ):
                 continue
             selected_pages = [page for page in pages if page["page"] in group["pages"]]
-            recovered = [] if snapshot.get("import_rules") else numbered_lab_candidates(fields, selected_pages)
+            recovered = [] if snapshot.get("import_rules") else numbered_field_candidates(fields, selected_pages)
             if recovered:
                 accumulated["candidates"].extend(recovered)
-                self.repo.save_event("report.lab_values_recovered", {
+                self.repo.save_event("report.numbered_values_recovered", {
                     "report": group, "field_ids": [item["field_id"] for item in recovered],
                 }, task_id)
 
@@ -596,7 +599,6 @@ class Pipeline:
 
     def _assess_reports(self, task_id, snapshot, current, pages, groups, results_by_report, problems):
         fields = field_index(snapshot)
-        profile = profile_for(snapshot, fields)
         items = []
         positions = self.current_occurrences(task_id)
         page_text = {page["page"]: page["text"] for page in pages}
@@ -611,14 +613,13 @@ class Pipeline:
                     self.repo.save_event("report.notice", {"report_id": group["id"], "field_id": target,
                                                           "code": code}, task_id)
             items.extend(assess_report(fields, current, results_by_report[group["id"]],
-                                       self.s.confidence_threshold, page_text, group, positions, profile))
+                                       self.s.confidence_threshold, page_text, group, positions))
         # Re-evaluation must not recreate a cleared value, or add a detail
         # record for a measurement already written to the original form.
         with self.repo.connection() as c:
             prior = [json.loads(r[0]) for r in c.execute(
                 "SELECT proposal_json FROM field_candidates WHERE task_id=? AND decision='verified' AND proposal_json IS NOT NULL",
                 (task_id,))]
-        from .row_mapping import protect_prior_writes
         protect_prior_writes(fields, items, prior, current, positions)
         self.record_assessments(task_id, snapshot, items)
         final, blocked = outcomes(items)
@@ -1090,6 +1091,10 @@ class Pipeline:
                 if row["decision"] == "verified":
                     continue
                 raise AdapterError("schema_changed", "候选对应的 CRF 已改变，请重新判断")
+            if (row["decision"] in {"validated", "unverified"} and item.get("disposition") != "manual"
+                    and (item.get("mapping_version") or item.get("mapped_by") not in (None, "source_row")
+                         or item.get("mapped_by") == "source_row" and not item.get("layout", {}).get("column"))):
+                raise AdapterError("mapping_ambiguous", "旧版自动映射尚未核验，请重试匹配后再写入")
             if item.get("disposition") in {"auto", "manual"}:
                 if row["decision"] != "skipped":
                     final.append(item)
@@ -1097,7 +1102,7 @@ class Pipeline:
                 # Historical execution states carry no clinical permission.
                 group = {"id": row["report_id"], "pages": item.get("report_pages") or list(pages) or [item.get("source_page") or 1]}
                 candidate = {**item, "proposed_value": item["final_value"]}
-                legacy.extend(assess(fields, current, {"candidates": [candidate]},
+                legacy.extend(assess_report(fields, current, {"candidates": [candidate]},
                                      self.s.confidence_threshold, pages, group, positions))
         if legacy:
             self.record_assessments(task_id, snapshot, legacy)

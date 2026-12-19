@@ -7,49 +7,42 @@ from .crf import same_value, validate_value
 from .write_plan import candidate_key, target_key
 
 
-def numbered_lab_candidates(fields, pages):
-    """Recover unambiguous unitless results from the OCR's numbered lab table."""
+def numbered_field_candidates(fields, pages):
+    """Diagnostic clues only. Match template labels without assuming a table layout."""
     labels = defaultdict(list)
     for field in fields.values():
-        label = field["label"].replace("（", "(").replace("）", ")").strip()
-        label = re.sub(r"\([^()]+\)$", "", label).strip()
-        labels[label.casefold()].append(field)
+        full = field["label"].strip().casefold()
+        labels[full].append(field)
+        short = re.sub(r"[(（][^()（）]+[)）]$", "", full).strip()
+        if short and short != full:
+            labels[short].append(field)
 
-    evidence = defaultdict(list)
+    by_group = defaultdict(dict)
     for page in pages:
-        # This layout preserves the history-column label at the end of each row.
-        # Use it as a row boundary so a reference value cannot become a result.
-        for row in re.finditer(r"(?:^|(?<=\n))[ \t]*\d+[ \t]*\r?\n([^\r\n]+)\r?\n([^\r\n]+)\r?\n(?:(?![ \t]*历次结果[ \t]*\r?$)[^\r\n]*\r?\n){0,4}[ \t]*历次结果[ \t]*\r?$", page["text"], re.M):
-            label, raw = (part.strip() for part in row.groups())
-            matches = labels.get(label.casefold(), [])
+        # The following line is a clue, not a verified column mapping.
+        lines = page["text"].splitlines(keepends=True)
+        for i in range(len(lines) - 2):
+            if not lines[i].strip().isdecimal():
+                continue
+            matches = labels.get(lines[i+1].strip().casefold(), ())
             if len(matches) != 1:
                 continue
             field = matches[0]
-            if not field.get("repeat_group") or field.get("unit") or field.get("has_unit") in (True, "Y"):
+            parent = field.get("repeat_group")
+            if not parent or field.get("unit") or field.get("has_unit") in (True, "Y"):
                 continue
-            if field.get("data_type") not in {"number", "integer", "float", "decimal", "string", "text", "enum"}:
+            raw = lines[i+2].strip()
+            value, error = validate_value(field, raw)
+            if error:
                 continue
-            value = raw
-            if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?|阴性|阳性|弱阳性", value):
-                continue
-            converted, error = validate_value(field, value)
-            if not error:
-                evidence[field["field_id"]].append((page["page"], row.group().strip(), raw, converted))
-
-    by_group = defaultdict(list)
-    for code, items in evidence.items():
-        field = fields[code]
-        page, source_text, raw, value = items[0]
-        if any(not same_value(field, value, other[-1]) for other in items[1:]):
-            continue
-        by_group[field["repeat_group"]].append({
-            "field_id": code, "form_code": field["form_code"], "source_page": page,
-            "source_text": source_text, "raw_value": raw, "proposed_value": value,
-            "confidence": 0.9, "action": "review", "issue_codes": [],
-            "reason": "OCR 编号检验行中的项目名唯一对应 CRF 字段，结果通过字段校验",
-        })
-    # Multiple distinct results must support the same repeat group.
-    return [item for items in by_group.values() if len(items) >= 2 for item in items]
+            code = field["field_id"]
+            by_group[parent].setdefault(code, []).append(dict(
+                field_id=code, form_code=field["form_code"], source_page=page["page"],
+                source_text="".join(lines[i:i+3]).strip(), raw_value=raw, proposed_value=value,
+                confidence=0, action="review", issue_codes=["column_uncertain"],
+                reason="编号行包含模板字段名，未确定该行的列对应关系"))
+    return [row for matches in by_group.values() if len(matches) > 1
+            for rows in matches.values() for row in rows]
 
 
 def report_groups(plan, pages):
@@ -112,6 +105,11 @@ def reconcile_candidates(fields, items):
             if item["disposition"] != "auto":
                 continue
             field = fields[item["field_id"]]
+            if item.get("mapped_by") == "source_row":
+                present = eligible[field["repeat_group"], target_key(item)]
+                if len(present) < 2:
+                    hold(item, "missing_fact")
+                    changed = True
             if field.get("match") == "explicit":
                 present = eligible[field["repeat_group"], target_key(item)]
                 required = field["key_fields"] + ([field["parent_link"]] if field.get("parent_link") else [])

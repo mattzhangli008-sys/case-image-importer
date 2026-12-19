@@ -11,6 +11,13 @@ def evidence_key(candidate):
     return (candidate.get("occurrence_id"), candidate.get("source_page"), candidate.get("source_text"), canonical_json(candidate.get("proposed_value")))
 
 
+def separate_columns(left, right):
+    a, b = left.get("layout") or {}, right.get("layout") or {}
+    return (a.get("column") and b.get("column") and a["column"] != b["column"]
+            and a.get("start") is not None and a["start"] == b.get("start")
+            and a.get("end") == b.get("end") and left.get("form_code") == right.get("form_code"))
+
+
 def disputed_codes(snapshot: dict, current: dict, proposal: dict, threshold: float) -> list[str]:
     fields = field_index(snapshot)
     codes = [x["code"] if isinstance(x, dict) else x for x in proposal.get("issues", [])]
@@ -43,6 +50,7 @@ MESSAGES = {
     "ocr_uncertain": "原文识别有疑问",
     "field_uncertain": "该字段的证据或映射需核对",
     "missing": "缺少字段证据",
+    "column_uncertain": "未确定原文列与字段的对应关系",
     "mapping_ambiguous": "字段不存在、归属不明或证据对应多个字段",
     "value_empty": "候选值为空",
     "type_invalid": "候选值不符合字段类型、单位或取值约束",
@@ -125,7 +133,7 @@ def policy_checks(item, field, quote):
     spec = field.get("policy", {})
     if field.get("projection_only") or spec.get("role") == "derived":
         hold(item, "projection_only")
-    if field.get("repeat_group") and item.get("occurrence_id") and not field.get("match") and item.get("mapped_by") != "ocr_row":
+    if field.get("repeat_group") and item.get("occurrence_id") and not field.get("match") and item.get("mapped_by") != "source_row":
         # Unconfigured summaries cannot identify a cross-document object.
         hold(item, "missing_identity")
     if field.get("match") == "explicit":
@@ -206,19 +214,14 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
         shared = field.get("policy", {}).get("shared_evidence")
         peers = by_evidence[evidence_key(candidate)]
         ambiguous = len(peers) > 1 and not all(
-            x is candidate or (ref and slot(x) == slot(candidate)) or
-            (candidate.get("mapped_by") == "ocr_row" and x.get("mapped_by") == "ocr_row") or
-            (candidate.get("mapped_by") == "axis" and x.get("mapped_by") == "axis"
-             and fields.get(x["field_id"], {}).get("repeat_group") == parent
-             and candidate.get("layout") != x.get("layout")) or
-            (candidate.get("evidence_role") and x.get("evidence_role") == candidate["evidence_role"]) or
+            x is candidate or (ref and slot(x) == slot(candidate)) or separate_columns(candidate, x) or
             (shared and fields.get(x["field_id"], {}).get("policy", {}).get("shared_evidence") == shared)
             for x in peers)
         if candidate.get("form_code") != field["form_code"] or ambiguous:
             hold(item, "mapping_ambiguous")
         if counts[slot(candidate)] > 1 and not ref:
             hold(item, "multiple_objects")
-        if group.get("uncertain") and candidate.get("mapped_by") != "ocr_row":
+        if group.get("uncertain"):
             hold(item, "report_group_ambiguous")
         quote = (candidate.get("source_text") or "").strip()
         if invalid_target:
@@ -238,11 +241,6 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
                 and (not candidate_notes or any(issue_applies(n, code, ref) for n in candidate_notes))):
             hold(item, "semantic_uncertain")
         for reason in candidate_notes + proposal.get("issues", []):
-            # Missing or uncertain LLM cells do not invalidate a result read
-            # independently from the current column of a configured table.
-            notice_code = reason["code"] if isinstance(reason, dict) else reason
-            if candidate.get("mapped_by") == "ocr_row" and notice_code in {"missing", "field_uncertain", "ocr_uncertain"}:
-                continue
             if issue_applies(reason, code, ref):
                 hold(item, reason["code"] if isinstance(reason, dict) else reason)
                 if isinstance(reason, dict):

@@ -1,262 +1,205 @@
-"""Match result cells and measurement axes to versioned template fields."""
+"""Check model suggestions against page-local table headers and literal OCR cells."""
 from __future__ import annotations
 
-from decimal import Decimal
-from functools import lru_cache
-import json
-from pathlib import Path
+from collections import Counter, defaultdict
 import re
+from unicodedata import normalize
 
-from .crf import digest
-
-NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
-CELL = re.compile(rf"([<>=≤≥]?)\s*({NUMBER})")
-RANGE = re.compile(rf"(?:[≤≥<>]\s*{NUMBER}|{NUMBER}\s*[-–~～]\s*{NUMBER})")
+from .crf import digest, plain_value, validate_value
+from .decisions import assess, hold, locate_evidence
 
 
-@lru_cache(maxsize=1)
-def profiles():
-    registry = {}
-    for path in sorted(Path(__file__).with_name("profiles").glob("*.json")):
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if data["snapshot_hash"] in registry:
-            raise ValueError("重复的模板提取配置")
-        registry[data["snapshot_hash"]] = data
-    return registry
+def _name(value):
+    return normalize("NFKC", value).strip().casefold()
 
 
-def profile_for(snapshot, fields):
-    config = profiles().get(snapshot.get("snapshot_hash"))
-    if not config:
+def _field_labels(field):
+    label = normalize("NFKC", field["label"]).strip()
+    yield label
+    yield from field.get("policy", {}).get("concept", [])
+    # A trailing uppercase abbreviation is usable only as a whole token.
+    # Never strip arbitrary qualifiers or use the declared unit as a label.
+    match = re.fullmatch(r"[^()]+\(([A-Z]{2,})\)", label)
+    if match and _name(match[1]) != _name(str(field.get("unit") or "")):
+        yield match[1]
+
+
+def _split(line, sep):
+    return [cell.strip() for cell in line.split(sep)]
+
+
+def _header(text, start, line, labels):
+    """Never carry headers across blank lines, changes of shape or page boundaries."""
+    sep = next((s for s in ("\t", "|", ",") if s in line), None)
+    cells = _split(line, sep)
+    if len(cells) < 2:
         return None
-    columns = config["columns"]
-    required = set(columns.values()) | set(config["measurements"])
-    required.update(k for group in config["dimensions"] + config["shared_sets"] for k in group)
-    if not required <= fields.keys():
-        raise ValueError("提取配置与字段目录不一致")
-    parents = {fields[k].get("repeat_group") for k in columns.values()}
-    if not all(parents) or len(parents) != 1 or len(set(columns.values())) != len(columns):
-        raise ValueError("结果列必须属于同一重复组且不可重复")
-    return config
+    for previous in reversed(text[:start].splitlines()):
+        parts = _split(previous, sep)
+        if len(parts) != len(cells) or not previous.strip():
+            break
+        names = [_name(p) for p in parts]
+        if any(n in labels for n in names):
+            if "" in names or len(set(names)) != len(names):
+                return None
+            return names, cells
+        # An unrecognised header or separator must end the preceding table.
+        if not any(re.fullmatch(r"[+-]?\d+(?:\.\d+)?", p) for p in parts):
+            break
+    return None
 
 
-def numbered_rows(text, config):
-    """A full header establishes order. A repeated last-column label closes each row."""
-    lines = list(re.finditer(r"[^\r\n]+", text))
-    cells = [m.group().strip() for m in lines]
-    header = config["header"]
-    start = None
-    for index, cell in enumerate(cells):
-        if cell != header[-1]:
-            continue
-        if cells[max(0,index+1-len(header)):index+1] == header:
-            start = index + 1
-            continue
-        if start is None:
-            continue
-        first, start = start, index + 1
-        row = cells[first:index]
-        if not 3 <= len(row) <= 6 or not row[0].isdigit():
-            continue
-        serial, name, raw, *extra = row
-        if not name or name.startswith(("[", "【")) or name.endswith((":", "：")):
-            continue
-        if not any(ch.isalpha() for ch in name):
-            continue
-        numeric = CELL.fullmatch(raw)
-        if not numeric and raw not in config["qualitative"]:
-            continue
-        values = {"name":name}
-        if numeric:
-            op, result = numeric.groups()
-            values["number"] = result
-            if op:
-                values["operator"] = op
-        else:
-            values["text"] = raw
-        if extra and extra[0] in config["units"]:
-            values["unit"] = extra.pop(0)
-        if extra and (RANGE.fullmatch(extra[0]) or extra[0] in config["qualitative"] or
-                      (not numeric and any(ch.isalpha() for ch in extra[0]) and "/" in extra[0])):
-            values["reference"] = extra[0]
-        yield int(serial), values, text[lines[first].start():lines[index].end()]
-
-
-def _fact(fields, fid, value, page, quote, ref, layout):
-    return dict(field_id=fid, form_code=fields[fid]["form_code"], proposed_value=value, raw_value=value,
-                source_page=page, source_text=quote, confidence=1.0, issue_codes=[], action="append_occurrence",
-                occurrence_id=ref, layout=layout, source_kind="table", mapped_by="ocr_row")
-
-
-def _overlap(previous, rows):
-    # Restarting at 1 usually denotes another sample. Require a continuing
-    # numbered run and multiple matching names and current results.
-    if not previous or not rows or rows[0][0] <= min(previous):
-        return False
-    streak, last = 0, None
-    for serial, values, _ in rows:
-        before = previous.get(serial)
-        if before and all(before.get(k) == values.get(k) for k in ("name","number","text","operator")):
-            streak = streak + 1 if last == serial - 1 else 1
-            if streak >= 3:
-                return True
-            last = serial
-    return False
-
-
-def table_facts(config, fields, group, pages):
-    """Keep each numbered result atomic. Match overlapping continuation pages by row."""
-    output, seen, covered = [], {}, set()
-    columns = config["columns"]
-    panel = 0
-    for page in sorted(group["pages"]):
-        rows = list(numbered_rows(pages.get(page, ""), config))
-        if not rows:
-            continue
-        covered.add(page)
-        if not _overlap(seen, rows):
-            panel += 1
-            seen = {}
-        for serial, values, quote in rows:
-            prior = seen.get(serial)
-            if prior:
-                # Different OCR renderings of the same overlapping cells must
-                # not be spliced. Keep the first complete reading and its source.
-                if any(values.get(k) != prior.get(k) for k in ("name","number","text","operator")):
-                    continue
-                values = {k:v for k,v in values.items() if k not in prior or prior[k] == v}
-            seen.setdefault(serial, values)
-            ref = "row-" + digest([group["id"], panel, serial, values["name"]])
-            for role, value in values.items():
-                layout = dict(row=serial, column=role, panel=panel)
-                output.append(_fact(fields, columns[role], value, page, quote, ref, layout))
-    return output, covered
-
-
-def _measure(config, fields, item, group, pages):
-    """Recover an explicitly named measurement, never borrow a neighbouring number."""
-    from .decisions import locate_evidence
-    page = item["source_page"]
-    quote = (item.get("source_text") or "").strip()
-    if not locate_evidence(pages.get(page, ""), quote):
-        return [item]
-    targets = {word: key for key, words in config["measurements"].items() for word in words}
-    names = sorted([*targets, *config["detail_only"]], key=len, reverse=True)
-    pattern = r"(?:^|[：:，,；;\s])[*＊]?(" + "|".join(map(re.escape, names)) + r")\s*[:：]?\s*(" + NUMBER + r")\s*([^\s，,；;]*)"
-    matches = list(re.finditer(pattern, quote))
+def _column(field, item, header, labels):
+    names, cells = header
+    matches = [i for i, name in enumerate(names) if field["field_id"] in labels.get(name, ())]
     if len(matches) != 1:
-        return [{**item, "issue_codes":[*item.get("issue_codes", []), "semantic_mismatch"]}]
-    name, raw, unit = matches[0].groups()
-    target = targets.get(name)
-    expected = fields[target].get("unit") if target else None
-    observed = config["unit_aliases"].get(unit, unit)
-    if not target or (expected and unit and observed != expected):
-        # No dedicated compatible field: preserve the literal item and its
-        # paired result in the template's detail record instead.
-        ref = "inline-" + digest([group["id"], name, quote])
-        cells = dict(name=name, number=raw)
-        if unit and (unit in config["units"] or unit in config["unit_aliases"]
-                     or re.fullmatch(r"[×μµa-zA-Z%/][0-9a-zA-Zμµ×^/%.]*", unit)):
-            cells["unit"] = unit
-        elif unit:
-            return [{**item, "issue_codes":[*item.get("issue_codes", []), "semantic_mismatch"]}]
-        return [dict(_fact(fields, config["columns"][role], value, page, quote, ref,
-                           dict(column=role)), mapped_from=item["field_id"]) for role,value in cells.items()]
-    return [{**item, "field_id":target, "form_code":fields[target]["form_code"], "raw_value":raw,
-             "proposed_value":raw, "mapped_from":item["field_id"], "mapped_by":"named_measurement"}]
+        return None
+    i = matches[0]
+    if len(labels[names[i]]) != 1:
+        return None
+    value, error = validate_value(field, item.get("proposed_value"))
+    raw = plain_value(item.get("raw_value"))
+    if (error or validate_value(field, cells[i]) != (value, None)
+            or raw is not None and str(raw).strip() != cells[i]):
+        return None
+    return {"header": names[i], "column": i + 1}
 
 
-def _axes(config, fields, item):
-    quote = item.get("source_text") or ""
-    for axes in config["dimensions"]:
-        if item["field_id"] not in axes:
+def _flag(row, reason):
+    for item in row:
+        item["issue_codes"] = list(dict.fromkeys([*item.get("issue_codes", []), reason]))
+
+
+def bind_rows(fields, candidates, group, pages):
+    """Use OCR to verify suggestions, never to produce new values or choose a field."""
+    result = [dict(x) for x in candidates]
+    labels = defaultdict(lambda: defaultdict(set))
+    for fid, field in fields.items():
+        scope = field.get("repeat_group") or field["form_code"]
+        for label in _field_labels(field):
+            labels[scope][_name(label)].add(fid)
+
+    groups = defaultdict(list)
+    for item in result:
+        field = fields.get(item["field_id"])
+        if not field or item.get("outside_catalog") or item.get("form_code") != field["form_code"]:
             continue
-        # Bind by axis order, even when two axes have the same numeric value.
-        pattern = r"(\d+(?:\.\d+)?)\s*(mm|cm)?\s*[×*xX]\s*(\d+(?:\.\d+)?)\s*(mm|cm)?(?:\s*[×*xX]\s*(\d+(?:\.\d+)?)\s*(mm|cm)?)?"
-        hits = list(re.finditer(pattern, quote))
-        if len(hits) > 1:
-            return {**item, "issue_codes":[*item.get("issue_codes", []), "multiple_objects"]}
-        if not hits:
-            return item
-        pairs = hits[0].groups()
-        i = axes.index(item["field_id"]) * 2
-        units = {u for u in pairs[1::2] if u}
-        unit = pairs[i+1] or (next(iter(units)) if len(units) == 1 else None)
-        if (not pairs[i] or not unit or fields[item["field_id"]].get("unit") != "mm"
-                or re.match(r"\s*[-–~～]", quote[hits[0].end():])):
-            return {**item, "issue_codes":[*item.get("issue_codes", []), "semantic_mismatch"]}
-        number = Decimal(pairs[i]) * (10 if unit == "cm" else 1)
-        return {**item, "proposed_value":str(number), "mapped_by":"axis", "layout":{"axis":i//2}}
-    return item
-
-
-def align_proposal(config, fields, group, pages, proposal):
-    """Prefer directly located cells to unconstrained scalar model suggestions."""
-    if not config:
-        return proposal
-    facts, covered = table_facts(config, fields, group, pages)
-    detail = fields[config["columns"]["name"]]["repeat_group"]
-    mapped = []
-    for raw in proposal.get("candidates", []):
-        item = dict(raw)
-        fid = item["field_id"]
-        field = fields.get(fid)
-        if not field or item.get("outside_catalog") or field["form_code"] != item.get("form_code"):
-            mapped.append(item)
+        # Tables declared by the template have already been checked in coverage_checks.
+        if item.get("template_column_checked") or (
+                item.get("source_kind") == "table" and item.get("layout", {}).get("row")):
             continue
-        if item["source_page"] in covered and (field.get("repeat_group") == detail or fid in config["measurements"]):
-            # Original suggestions are retained in ai_runs; the source table
-            # is authoritative here, including results the model never returned.
-            continue
-        if fid in config["measurements"]:
-            mapped.extend(_measure(config, fields, item, group, pages))
-        else:
-            mapped.append(_axes(config, fields, item))
-    for item in mapped:
-        field = fields.get(item["field_id"], {})
-        label = field.get("label")
-        if label in config["shared_labels"]:
-            item["evidence_role"] = label
-        for shared in config["shared_sets"]:
-            if item["field_id"] in shared:
-                item["evidence_role"] = shared[0]
-    return {**proposal, "candidates":mapped + facts}
+        parent = field.get("repeat_group")
+        if not validate_value(field, item.get("proposed_value"))[1]:
+            groups[parent, field["form_code"]].append(item)
+
+    for (parent, form), items in groups.items():
+        counts = Counter(x["field_id"] for x in items)
+        unkeyed = parent and not fields[items[0]["field_id"]].get("match")
+        multiple = unkeyed and max(counts.values()) > 1
+        cited = defaultdict(list)
+        for item in items:
+            page = item.get("source_page")
+            if page not in group["pages"]:
+                continue
+            text = pages.get(page, "")
+            quote = (item.get("source_text") or "").strip()
+            span = locate_evidence(text, quote)
+            if not span:
+                continue
+            offset = text.index(span)
+            start = text.rfind("\n", 0, offset) + 1
+            end = text.find("\n", offset + len(span))
+            end = len(text) if end < 0 else end
+            cited[page, start, end].append(item)
+
+        for (page, start, end), row in cited.items():
+            text = pages[page]
+            line = text[start:end].rstrip("\r")
+            if not line.strip():
+                continue
+            ids = {x["field_id"] for x in row}
+            names = labels[parent or form]
+            header = _header(text, start, line, names) if "\n" not in line else None
+            # Reject unlabelled multi-value rows even if only one candidate survived.
+            numbers = re.findall(r"(?<![\w.])[+-]?\d+(?:\.\d+)?(?![\w.])", line)
+            bare = len(numbers) > 1 and re.fullmatch(r"[\d .,|\t+\-]+", line) and re.search(r"[ ,|\t]", line.strip())
+            table = (header or bare or "|" in line or (len(numbers) > 1 and "\t" in line)
+                     or any(x.get("source_kind") == "table" for x in row))
+            shared = (len(ids) > 1 and len({x.get("source_text") for x in row}) == 1
+                      and sum(x.get("action") != "review" for x in row) > 1)
+            if not (table or multiple or shared):
+                continue
+            if (not header or len(ids) != len(row) or text.count(line.strip()) != 1
+                    or any((x.get("source_text") or "").strip() != line.strip() for x in row)):
+                _flag(row, "column_uncertain")
+                continue
+            columns = [_column(fields[x["field_id"]], x, header, names) for x in row]
+            if not all(columns) or (unkeyed and len(ids) < 2):
+                _flag(row, "column_uncertain")
+                continue
+            for item, column in zip(row, columns):
+                item["layout"] = {"start": start, "end": end, **column}
+                if unkeyed and not item.get("occurrence_id"):
+                    item.update(occurrence_id="source-" + digest(
+                        [group["id"], parent, page, start, end, line]), mapped_by="source_row")
+        if multiple or any(x.get("mapped_by") == "source_row" for x in items):
+            _flag([x for x in items if not x.get("occurrence_id")], "multiple_objects")
+    return result
 
 
-def assess_report(fields, current, proposal, threshold, pages, group, positions, config=None):
-    """Common entry for online matching, saved proposals and offline simulation."""
-    from .decisions import assess, hold
-    prepared = align_proposal(config, fields, group, pages, proposal)
-    items = assess(fields, current, prepared, threshold, pages, group, positions)
-    if not config:
-        return items
-    context = set(config["context"])
-    facts = {(x["repeat_group"], x.get("occurrence_id")) for x in items
-             if x["disposition"] in {"auto", "consistent"} and x["field_label"] not in context}
+def _conflicting_measurement(field, item):
+    """Check a single, explicitly labelled quantity. Do not infer a replacement ID."""
+    if field.get("data_type") not in {"number", "integer", "float", "decimal"}:
+        return False
+    unit = field.get("unit")
+    if not isinstance(unit, str) or not unit:
+        return False
+    if item.get("unit") and item["unit"] != unit:
+        return True
+    quote = normalize("NFKC", item.get("source_text") or "").strip()
+    m = re.fullmatch(r"([^\d\s:：,，;；]+)\s*:?\s*([+-]?\d+(?:\.\d+)?)\s*([A-Za-zµμ%°/]+)", quote)
+    if not m:
+        return False
+    name, raw, observed = m.groups()
+    if validate_value(field, raw) != (item["final_value"], None):
+        return True
+    if normalize("NFKC", unit) != observed:
+        return True
+    # Only compare a like-script explicit source label with the template's
+    # name / aliases. A different script may be a long name vs. abbreviation.
+    label = normalize("NFKC", field["label"]).replace(unit, "")
+    terms = [label, *field.get("policy", {}).get("concept", [])]
+    if any(name.casefold() in t.casefold() for t in terms):
+        return False
+    return (name.isalpha() and any(ch.isalpha() and ch.isascii() == name.isascii()
+                                  for ch in label))
+
+
+def assess_report(fields, current, proposal, threshold, pages, group, positions):
+    candidates = bind_rows(fields, proposal["candidates"], group, pages)
+    items = assess(fields, current, {**proposal, "candidates": candidates}, threshold, pages, group, positions)
     for item in items:
-        if (item.get("repeat_group") and item["field_label"] in context
-                and (item["repeat_group"], item.get("occurrence_id")) not in facts):
-            hold(item, "missing_fact")
-        item["mapping_version"] = config["version"]
+        if item["disposition"] == "auto" and _conflicting_measurement(fields[item["field_id"]], item):
+            hold(item, "semantic_mismatch")
     return items
 
 
 def protect_prior_writes(fields, items, prior, current, positions):
     """Restrict corrections to the original occurrence, even after a remote edit."""
     from .crf import same_value
-    from .decisions import hold
     from .write_plan import candidate_key, row_key
 
-    verified, evidence, changed_rows = set(), set(), set()
+    verified, changed_rows = set(), set()
+    prior_groups = defaultdict(set)
     for old in prior:
         code = old.get("field_id")
         if code not in fields:
             continue
         verified.add(candidate_key(old))
-        evidence.add((code, old.get("source_report"), old.get("source_page"), old.get("source_text")))
         parent = fields[code].get("repeat_group")
         if not parent:
             continue
+        prior_groups[parent, old.get("source_report") or old.get("report_id")].add(old.get("mapped_by"))
         key = row_key(parent, old)
         index = positions.get(key, -1)
         rows = current.get("values", {}).get(parent)
@@ -270,6 +213,9 @@ def protect_prior_writes(fields, items, prior, current, positions):
         parent = item.get("repeat_group")
         if candidate_key(item) in verified or (parent and row_key(parent, item) in changed_rows):
             hold(item, "value_conflict")
-        elif (item.get("mapped_from"), item.get("source_report"), item.get("source_page"),
-              item.get("source_text")) in evidence:
-            item["disposition"] = "duplicate"
+        elif parent and not fields[item["field_id"]].get("match"):
+            # Never reinterpret report-level or older generated positions as
+            # evidence-row positions, or the reverse, during an upgrade.
+            prior_modes = prior_groups.get((parent, item["source_report"]), set())
+            if prior_modes and prior_modes != {item.get("mapped_by")}:
+                hold(item, "multiple_objects")

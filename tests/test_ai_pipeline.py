@@ -17,7 +17,7 @@ from app.db import Repository, now
 from app.pipeline import Pipeline
 from app.decisions import decide
 from app.reports import reconcile_reports, report_groups
-from app.reports import numbered_lab_candidates
+from app.reports import numbered_field_candidates
 
 
 def test_numbered_lab_fallback_keeps_only_unique_valid_result_cells():
@@ -33,11 +33,11 @@ def test_numbered_lab_fallback_keeps_only_unique_valid_result_cells():
         ]
     }
     text = "25\n比重\n1.019\n1.003-1.030\n历次结果\n9\n亚硝酸盐\n阴性\n阴性\n历次结果\n14\n红细胞\n1\n0-3\n历次结果\n8\n酮体定性\n阴性\n阴性\n历次结果\n"
-    result = numbered_lab_candidates(fields, [{"page": 1, "text": text}])
+    result = numbered_field_candidates(fields, [{"page": 1, "text": text}])
     assert {x["field_id"] for x in result} == {"gravity", "nitrite"}
     assert next(x for x in result if x["field_id"] == "gravity")["proposed_value"] == 1.019
     assert all(x["source_text"] in text for x in result)
-    assert numbered_lab_candidates(fields, [{"page": 1, "text": "25\n比重\n1.019\n历次结果\n"}]) == []
+    assert numbered_field_candidates(fields, [{"page": 1, "text": "25\n比重\n1.019\n历次结果\n"}]) == []
 
 
 def test_empty_model_output_recovers_numbered_lab_values_without_dates(runtime):

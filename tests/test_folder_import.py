@@ -84,3 +84,57 @@ def test_changed_case_stops_before_rematch(runtime):
     p.run(task,"matching")
     business.create_patient.assert_not_called()
     assert p.task(task)["error_code"] == "patient_lookup_ambiguous"
+
+
+@pytest.mark.parametrize("notice", [
+    "identity_uncertain", "identity_conflict", "patient_mismatch",
+    {"code": "identity_uncertain", "message": "No header"},
+])
+def test_patient_folder_is_authoritative(runtime, notice):
+    p, task, business, state, llm = runtime
+    llm.return_value = proposal(action="review", issue_codes=["identity_uncertain"])
+    llm.return_value["issues"] = [notice]
+    p.run(task)
+    assert state["values"] == {"age": 56}
+    assert p.task(task)["status"] == "succeeded"
+    assert business.patient.call_args.args[1] == "0001"
+
+
+def test_saved_mode_reuses_original_candidates_without_ai_or_overwrite(runtime):
+    p, task, business, state, llm = runtime
+    llm.return_value = proposal()
+    llm.return_value["issues"] = ["identity_uncertain"]
+    # Simulate an older task whose original model output is still available.
+    with patch("app.decisions.issue_applies", return_value=True):
+        p.run(task)
+    assert not state["values"]
+    with p.repo.connection() as c:
+        c.execute("DELETE FROM saved_proposals")
+    with patch("app.pipeline.LLMClient.propose", side_effect=AssertionError), patch(
+            "app.pipeline.OCRAdapter.extract", side_effect=AssertionError):
+        main.retry_saved_task(task)
+        p.run(task, p.task(task)["processing_mode"])
+        assert state["values"] == {"age":56}
+        assert p.task(task)["imported_field_count"] == 1
+        p.run(task, "saved")
+        state["values"]["age"] = 44
+        p.run(task, "saved")
+        assert state["values"]["age"] == 44
+        state["values"].clear()
+        p.run(task, "saved")
+        assert not state["values"]
+    business.save.assert_called_once()
+
+
+def test_saved_mode_requires_same_template_and_ocr(runtime):
+    p, task, business, state, llm = runtime
+    p.run(task)
+    business.crf_snapshot.return_value = snapshot(repeat=True)
+    p.run(task, "saved")
+    assert p.task(task)["error_code"] == "schema_changed"
+    business.crf_snapshot.return_value = snapshot()
+    with p.repo.connection() as c:
+        c.execute("UPDATE ocr_results SET pages_json=json_set(pages_json,'$[0].text','changed')")
+    p.run(task, "saved")
+    assert p.task(task)["error_code"] == "saved_inputs_changed"
+    business.save.assert_called_once()

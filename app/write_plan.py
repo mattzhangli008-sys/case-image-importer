@@ -42,7 +42,7 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
             if key in rows:
                 join(index, rows[key])
             rows[key] = index
-            if item.get("mapped_by") == "ocr_row":
+            if item.get("mapped_by") == "source_row":
                 table = parent, item.get("report_id")
                 if table in tables:
                     join(index, tables[table])

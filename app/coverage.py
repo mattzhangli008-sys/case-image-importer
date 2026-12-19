@@ -53,7 +53,10 @@ def coverage_checks(snapshot, fields, group, pages, result, recover):
             controlled = {mapping[e] for e in topic.table.value_columns.values()}
             from .crf import same_value
             for item in candidates:
-                if item["field_id"] in controlled and not any(
+                if item["field_id"] not in controlled:
+                    continue
+                item["template_column_checked"] = True
+                if not any(
                         cell["field_id"] == item["field_id"]
                         and cell["source_page"] == item["source_page"]
                         and cell["occurrence_id"] == item.get("occurrence_id")

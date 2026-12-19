@@ -8,7 +8,7 @@ from .ai import LLMError, suggestion_system_prompt
 from .crf import canonical_json, plain_value, same_value, validate_value
 from .decisions import locate_evidence
 from .reports import reconcile_candidates
-from .row_mapping import assess_report, profile_for
+from .row_mapping import assess_report
 from .token_budget import estimate_text_tokens
 from .write_plan import target_key
 
@@ -54,7 +54,7 @@ def triggers(items, fields, hits, settings, current):
         if fid not in fields:
             continue
         by_field[fid].append(item)
-        if item.get("outside_catalog") or item.get("mapped_by") == "ocr_row":
+        if item.get("outside_catalog") or item.get("mapped_by") == "source_row":
             continue
         codes = set(item["reasons"])
         deps = fields[fid].get("depend_on") or []
@@ -83,7 +83,7 @@ def triggers(items, fields, hits, settings, current):
         elif len(rows) > len(by_field[fid]) and settings.llm_review_objects:
             reasons[fid].add("multiple_objects")
             for item in by_field[fid]:
-                if item.get("mapped_by") == "ocr_row":
+                if item.get("mapped_by") == "source_row":
                     continue
                 if not fields[fid].get("repeat_group") or sum(
                         page in item["report_pages"] for page, *_ in rows) > sum(
@@ -187,12 +187,11 @@ def apply_answers(ids, answers, reasons, by_field, hits, fields, proposals, grou
 def review(pipeline, task, client, snapshot, fields, catalog, current, pages, groups, proposals, problems, uncertain_routes=()):
     settings = client.s
     text = {p["page"]: p["text"] for p in pages}
-    profile = profile_for(snapshot, fields)
     positions = pipeline.current_occurrences(task)
     items = []
     for group in groups:
         items.extend(assess_report(fields, current, deepcopy(proposals[group["id"]]),
-                                   settings.confidence_threshold, text, group, positions, profile))
+                                   settings.confidence_threshold, text, group, positions))
     reconcile_candidates(fields, items)
     hits = label_hits(fields, text)
     reasons, by_field, holds = triggers(items, fields, hits, settings, current)
