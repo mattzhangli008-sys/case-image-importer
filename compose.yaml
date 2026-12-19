@@ -1,0 +1,15 @@
+services:
+  import-agent:
+    build: .
+    ports:
+      - "${IMPORT_PORT:-18990}:8000"
+    env_file: .env
+    environment:
+      IMPORT_ROOT: /app/data/inbox
+      IMPORT_DB: /app/data/importer.sqlite3
+      SYSTEM_API_URL: ${SYSTEM_API_URL:-http://host.docker.internal:18000}
+    volumes:
+      - ./data:/app/data
+      - ${IMPORT_HOST_ROOT:-./data/inbox}:/app/data/inbox
+    restart: unless-stopped
+

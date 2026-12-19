@@ -1,0 +1,24 @@
+.env
+.env.*
+!.env.example
+.venv/
+.venv-dev/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log
+*.log.*
+*.sqlite3*
+/data/
+/outputs/
+
+# Keep local workbooks and case audits out of the public repository.
+/docs/*.xlsx
+/docs/import-audit-*/**
+!/docs/import-audit-*/*.py
+!/docs/import-audit-20261215/phase1/
+!/docs/import-audit-20261215/phase1/summary.md
+!/docs/import-audit-20261215/phase1/comparison.csv
+!/docs/import-audit-20261215/phase1/config.json
+

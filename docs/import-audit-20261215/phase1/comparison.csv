@@ -1,0 +1,13 @@
+﻿匿名例,目标,裁决状态,模拟已有值,旧拟写,新拟写,证据页与候选,拦截原因
+D04,quit_years,应留空,,59,,p9 59 (review),"low_confidence, semantic_uncertain"
+D04,DBIL,已裁决,38,3.8,,p15 3.8 (review),value_conflict
+D05,site,待裁决,,部位甲,,p23 部位甲 (review) / p25 部位乙 (review),cross_report_conflict
+D05,depth,待裁决,,300,,p23 500 (review) / p25 300 (review),cross_report_conflict
+D05,margin,待裁决,,阳性,,p23 阳性 (review),"cross_report_conflict, semantic_uncertain"
+D06,observation,已裁决,,不染,不染,p18 不染 (auto),
+D06,score,待裁决,,6,,p31 6 (review),semantic_uncertain
+D07,procedure,应留空,,ESTD,,p20 ESTD (review),"low_confidence, semantic_uncertain"
+D07,reported_hb,已裁决,,153,153,p38 153 (auto),
+D07,creatinine,已裁决,,90.0,90.0,p39 90.0 (auto) / p40 90.0 (duplicate),
+D08,specimen,待裁决,,乙,,p7 甲 (review) / p7 乙 (review),multiple_objects
+D08,hb,应留空,,4.28,,p17 4.28 (review),"low_confidence, semantic_uncertain"
