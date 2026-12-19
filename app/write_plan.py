@@ -2,12 +2,25 @@
 from collections import defaultdict
 
 
+def target_key(item):
+    """Explicit identities span reports. Keep legacy report slots isolated."""
+    ref = item.get("occurrence_id") or ""
+    return ("" if ref else item.get("report_id") or "", ref)
+
+
 def candidate_key(item):
-    return item["field_id"], item.get("report_id") or ""
+    return item["field_id"], *target_key(item)
+
+
+def row_key(parent, item):
+    report, ref = target_key(item)
+    if ref:
+        return f"{parent}@{len(ref)}:{ref}"
+    return parent + "#" + report if report else parent
 
 
 def plan_write_batches(fields, candidates, *, scalar_limit=50):
-    """Keep one report row atomic; join dependencies before packing scalars."""
+    """Keep one instance atomic; join dependencies before packing scalars."""
     parents = list(range(len(candidates)))
 
     def root(index):
@@ -25,7 +38,7 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
         by_field[item["field_id"]].append(index)
         parent = field.get("repeat_group")
         if parent:
-            key = parent, item.get("report_id") or ""
+            key = row_key(parent, item)
             if key in rows:
                 join(index, rows[key])
             rows[key] = index
@@ -42,10 +55,10 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
                 target = candidates[other]
                 target_field = fields.get(target["field_id"], {})
                 # A scalar prerequisite applies to all rows. A row child can
-                # only satisfy a dependency in that same report occurrence.
+                # only satisfy a dependency in that same occurrence.
                 if not target_field.get("repeat_group") or (
                     target_field.get("repeat_group") == field.get("repeat_group")
-                    and (target.get("report_id") or "") == (item.get("report_id") or "")
+                    and target_key(target) == target_key(item)
                 ):
                     join(index, other)
 

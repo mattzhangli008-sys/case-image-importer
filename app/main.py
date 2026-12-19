@@ -146,6 +146,8 @@ def fetch_task(task_id: int, *, for_log: bool = False):
         if ocr_row:
             result["ocr"] = {**dict(ocr_row), "pages": json.loads(ocr_row["pages_json"] or "[]")}
         result["fields"] = [dict(x) for x in c.execute("SELECT * FROM field_candidates WHERE task_id=? ORDER BY id", (task_id,)).fetchall()]
+        result["coverage"] = [json.loads(row[0]) for row in c.execute(
+            "SELECT payload_json FROM events WHERE task_id=? AND kind='topic.coverage' ORDER BY id", (task_id,))]
         result["assessments"] = []
         for row in c.execute("SELECT * FROM candidate_assessments WHERE task_id=? ORDER BY id DESC", (task_id,)):
             record = dict(row)
@@ -1092,6 +1094,10 @@ def resolve_issue(task_id: int, issue_id: int, payload: ResolvePayload):
                     final, seen = [], set()
                     for item in payload.fields:
                         definition = definitions.get(item.field_id)
+                        if definition and (definition.get("projection_only") or definition.get("policy", {}).get("role") == "derived"):
+                            raise HTTPException(422, "兼容投影和派生字段只读")
+                        if definition and definition.get("match") == "explicit" and not candidate.get("occurrence_id"):
+                            raise HTTPException(422, "缺少实例编号，请补充关联证据后重新判断")
                         if not definition or definition["form_code"] != item.form_code or item.field_id in seen:
                             raise HTTPException(422, "字段 ID 或子表单不合法/重复")
                         if bound and item.field_id != candidate["field_id"] and candidate["field_id"] in definitions:

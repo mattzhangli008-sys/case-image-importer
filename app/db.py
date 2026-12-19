@@ -108,14 +108,16 @@ class Repository:
                     except (TypeError, ValueError, AttributeError):
                         report_id = ""
                     c.execute("UPDATE field_candidates SET report_id=? WHERE id=?", (report_id, row["id"]))
+            if "occurrence_id" not in candidate_columns:
+                c.execute("ALTER TABLE field_candidates ADD COLUMN occurrence_id TEXT NOT NULL DEFAULT ''")
             table_sql = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='field_candidates'").fetchone()[0]
-            updated_sql = re.sub(r"UNIQUE\s*\(\s*task_id\s*,\s*field_id\s*\)", "UNIQUE(task_id, field_id, report_id)", table_sql, flags=re.I)
+            updated_sql = re.sub(r"UNIQUE\s*\(\s*task_id\s*,\s*field_id\s*(?:,\s*report_id\s*)?\)", "UNIQUE(task_id, field_id, report_id, occurrence_id)", table_sql, flags=re.I)
             if updated_sql != table_sql:
-                updated_sql = updated_sql.replace("field_candidates", "field_candidates_by_report", 1)
+                updated_sql = updated_sql.replace("field_candidates", "field_candidates_by_instance", 1)
                 c.execute(updated_sql)
-                c.execute("INSERT INTO field_candidates_by_report SELECT * FROM field_candidates")
+                c.execute("INSERT INTO field_candidates_by_instance SELECT * FROM field_candidates")
                 c.execute("DROP TABLE field_candidates")
-                c.execute("ALTER TABLE field_candidates_by_report RENAME TO field_candidates")
+                c.execute("ALTER TABLE field_candidates_by_instance RENAME TO field_candidates")
             write_columns = {row[1] for row in c.execute("PRAGMA table_info(write_batches)")}
             if "candidates_json" not in write_columns:
                 c.execute("ALTER TABLE write_batches ADD COLUMN candidates_json TEXT NOT NULL DEFAULT '[]'")

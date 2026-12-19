@@ -382,7 +382,8 @@ class BusinessAdapter:
                           for label, row in (("下载前", version_data), ("下载后", after))}
                 raise AdapterError("schema_changed", "下载 CRF 期间版本发生变化，请重新判断；" + json.dumps(detail, ensure_ascii=False))
             version_data.setdefault("code", code)
-            return build_snapshot(version_data, schema, template, dictionary)
+            from .template_rules import attachment
+            return build_snapshot(version_data, schema, template, dictionary, rules=attachment(template, code))
         except (AdapterError, ValueError, TypeError, KeyError) as exc:
             if isinstance(exc, AdapterError):
                 raise

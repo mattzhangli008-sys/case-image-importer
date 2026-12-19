@@ -3,7 +3,7 @@ D04,quit_years,应留空,,59,,p9 59 (review),"low_confidence, semantic_uncertain
 D04,DBIL,已裁决,38,3.8,,p15 3.8 (review),value_conflict
 D05,site,待裁决,,部位甲,,p23 部位甲 (review) / p25 部位乙 (review),cross_report_conflict
 D05,depth,待裁决,,300,,p23 500 (review) / p25 300 (review),cross_report_conflict
-D05,margin,待裁决,,阳性,,p23 阳性 (review),"cross_report_conflict, semantic_uncertain"
+D05,margin,待裁决,,阳性,,p23 阳性 (review),semantic_uncertain
 D06,observation,已裁决,,不染,不染,p18 不染 (auto),
 D06,score,待裁决,,6,,p31 6 (review),semantic_uncertain
 D07,procedure,应留空,,ESTD,,p20 ESTD (review),"low_confidence, semantic_uncertain"

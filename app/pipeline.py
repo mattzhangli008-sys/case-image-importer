@@ -7,19 +7,25 @@ from pathlib import Path
 
 from .adapters import AdapterError, OCRAdapter
 from .ai import CONTEXT_SAFETY_TOKENS, FIELD_ROUTE_PROMPT, LLMClient, LLMError, compact_ocr, output_token_budget, suggestion_system_prompt
-from .crf import FieldDependencyError, canonical_json, digest, field_index, normalize_fields, build_changes, required_fields_missing, same_value, validate_value, is_null_value
+from .crf import resolve_position, FieldDependencyError, canonical_json, digest, field_index, normalize_fields, build_changes, required_fields_missing, same_value, validate_value, is_null_value
 from .db import now
 from .decisions import assess, outcomes, hold, problem_for
 from .reports import report_groups, reconcile_candidates, numbered_lab_candidates
 from .token_budget import estimate_text_tokens
-from .write_plan import candidate_key, plan_write_batches
+from .write_plan import candidate_key, plan_write_batches, row_key, target_key
 
 
 _MULTI_SELECT_TYPES = {"checkbox", "multiselect", "multi_select", "select-multiple", "select_multiple", "multiple_select", "select-multi"}
 _LARGE_FORM_FIELD_THRESHOLD = 500
-_PROMPT_VERSION = "crf-form-routing-v8-no-null-suggestions"
+_PROMPT_VERSION = "crf-instance-v9"
 _SUGGEST_INVALID_OUTPUT_RETRIES = 3
 _CASE_WRITE_LOCKS = [threading.RLock() for _ in range(64)]
+
+
+def evidence_pages(item):
+    if item.get("occurrence_id"):
+        return {x["source_page"] for x in item.get("sources", [item])}
+    return item.get("report_pages", [item.get("source_page")])
 
 
 def any_conflict_issue(repo, task_id):
@@ -116,6 +122,9 @@ class Pipeline:
                     metadata["multiple"] = str(field.get("show_type") or "").lower() in _MULTI_SELECT_TYPES
             if field.get("repeat_group"):
                 metadata["repeat_group"] = group_alias[field["repeat_group"]]
+            for key in ("policy", "key_fields", "fact_fields", "match", "projection_only"):
+                if key in field:
+                    metadata[key] = field[key]
             dependencies = field.get("depend_on")
             if dependencies not in (None, "", [], {}):
                 metadata["depend_on"] = dependencies
@@ -437,7 +446,7 @@ class Pipeline:
                             # Keep invalid original suggestions as evidence even if recovery succeeds.
                             first = {"candidates": first.get("candidates", []) + [
                                 x for x in retried.get("candidates", []) if x not in first.get("candidates", [])],
-                                "issues": list(dict.fromkeys(first.get("issues", []) + retried.get("issues", [])))}
+                                "issues": first.get("issues", []) + retried.get("issues", [])}
                     first = self.enrich_candidate_forms(first, fields)
                     report_for_page = {number: report for report in selected_reports for number in report["pages"]}
                     allowed_fields_by_report = {}
@@ -506,17 +515,49 @@ class Pipeline:
             ):
                 continue
             selected_pages = [page for page in pages if page["page"] in group["pages"]]
-            recovered = numbered_lab_candidates(fields, selected_pages)
+            recovered = [] if snapshot.get("import_rules") else numbered_lab_candidates(fields, selected_pages)
             if recovered:
                 accumulated["candidates"].extend(recovered)
                 self.repo.save_event("report.lab_values_recovered", {
                     "report": group, "field_ids": [item["field_id"] for item in recovered],
                 }, task_id)
 
+        if snapshot.get("import_rules"):
+            from .coverage import coverage_checks
+
+            def recover(name, requested):
+                units = [{"report": group, "form_code": fields[fid]["form_code"],
+                          "fields": {fid: prompt_fields[fid]}} for fid in requested]
+                inputs = self.suggest_inputs(units, pages, current, snapshot)
+                inputs["coverage_topic"] = name
+                if estimate_text_tokens(canonical_json(inputs)) > self._input_budget(client):
+                    problems.append({"code": "coverage_budget", "report": group, "message": "主题超出补提预算 " + name})
+                    return
+                run_batches([(units, inputs, "suggest")], allow_empty_retry=False)
+
+            for group in groups:
+                selected = [page for page in pages if page["page"] in group["pages"]]
+                for entry in coverage_checks(snapshot, fields, group, selected, results_by_report[group["id"]], recover):
+                    self.repo.save_event("topic.coverage", {**entry, "snapshot_hash": snapshot["snapshot_hash"]}, task_id)
+                    if entry["status"] == "missing":
+                        problems.append({"code": "coverage_missing", "report": group, **entry,
+                                         "message": "已检查主题，仍有字段缺少证据 " + entry["topic"]})
+
         items = []
         positions = self.current_occurrences(task_id)
         page_text = {page["page"]: page["text"] for page in pages}
         for group in groups:
+            for note in results_by_report[group["id"]]["issues"]:
+                if isinstance(note, dict):
+                    code = note.get("code")
+                    target = note.get("field_id")
+                else:
+                    code, _, target = note.partition(":")
+                if code in {"missing", "field_uncertain"} and target:
+                    problems.append({"code": code, "report": group, "field_id": target,
+                                     "severity": "info" if code == "missing" else "warning",
+                                     "notice": note, "resolved_by_rule": code == "missing",
+                                     "message": "字段缺少证据" if code == "missing" else "字段需复核"})
             items.extend(assess(fields, current, results_by_report[group["id"]],
                                 self.s.confidence_threshold, page_text, group, positions))
         self.record_assessments(task_id, snapshot, items)
@@ -573,8 +614,8 @@ class Pipeline:
         parent = field.get("repeat_group")
         if not parent:
             return current.get("values", {}).get(item["field_id"])
-        key = parent + "#" + item["report_id"] if item.get("report_id") else parent
-        index = positions.get(key, -1)
+        index = resolve_position(field, item, current, positions)
+        index = -1 if index is None else index
         rows = current.get("values", {}).get(parent)
         if not isinstance(rows, list) or not 0 <= index < len(rows) or not isinstance(rows[index], dict):
             return None
@@ -595,7 +636,7 @@ class Pipeline:
     def mark_candidates_verified(self, task_id, fields, items, actual, positions):
         with self.repo.connection() as c:
             for item in items:
-                row = c.execute("SELECT id,final_value_json FROM field_candidates WHERE task_id=? AND field_id=? AND report_id=?", (task_id, *candidate_key(item))).fetchone()
+                row = c.execute("SELECT id,final_value_json FROM field_candidates WHERE task_id=? AND field_id=? AND report_id=? AND occurrence_id=?", (task_id, *candidate_key(item))).fetchone()
                 # A historical batch must not verify a newer, different proposal.
                 if not row or row["final_value_json"] is None:
                     continue
@@ -651,7 +692,7 @@ class Pipeline:
                         continue
                     manual = item.get("disposition") == "manual"
                     changed = got != item.get("current_value") if manual else got not in (None, "", [], {})
-                    if operator == "retry" and prior and prior["final_value"] == expected:
+                    if (operator == "retry" or operator == "auto" and item.get("occurrence_id")) and prior and prior["final_value"] == expected:
                         changed = True
                     if changed and not error:
                         if operator not in {"auto", "retry"}:
@@ -660,7 +701,7 @@ class Pipeline:
                         hold(issue_item, "value_conflict")
                         self.issue(task_id, "value_conflict", problem_for(issue_item))
                         with self.repo.connection() as c:
-                            c.execute("UPDATE field_candidates SET decision='conflict',actual_value_json=? WHERE task_id=? AND field_id=? AND report_id=?", (canonical_json(got), task_id, *candidate_key(item)))
+                            c.execute("UPDATE field_candidates SET decision='conflict',actual_value_json=? WHERE task_id=? AND field_id=? AND report_id=? AND occurrence_id=?", (canonical_json(got), task_id, *candidate_key(item)))
                         if operator == "retry":
                             raise AdapterError("conflict", "当前值已改变，停止重试，请先复核: " + item["field_id"])
                         continue
@@ -703,14 +744,16 @@ class Pipeline:
         normalized = []
         def mark_skipped(item):
             with self.repo.connection() as c:
-                c.execute("UPDATE field_candidates SET decision='skipped' WHERE task_id=? AND field_id=? AND report_id=? AND decision IN ('validated','unverified')",
-                          (task_id, item.get("field_id"), item.get("report_id") or ""))
+                c.execute("UPDATE field_candidates SET decision='skipped' WHERE task_id=? AND field_id=? AND report_id=? AND occurrence_id=? AND decision IN ('validated','unverified')",
+                          (task_id, *candidate_key(item)))
         for item in final:
             if is_null_value(item.get("final_value")):
                 self.issue(task_id, "value_empty", {"field_id": item.get("field_id"), "candidate": item, "write_skipped": True, "message": "最终候选值为 null，该候选已跳过，不录入"})
                 mark_skipped(item)
                 continue
             definition = fields.get(item.get("field_id"))
+            if definition and (definition.get("projection_only") or definition.get("policy", {}).get("role") == "derived"):
+                raise AdapterError("projection_only", "只读字段禁止提交")
             if not definition:
                 self.issue(task_id, "mapping_ambiguous", {"field_id": item.get("field_id"), "write_blocked": True, "message": "写入前字段已不在当前 CRF 中，该字段未提交"})
                 mark_skipped(item)
@@ -727,8 +770,9 @@ class Pipeline:
         rows = {}
         for item in normalized:
             if item["repeat_group"]:
-                rows.setdefault((item["repeat_group"], item.get("report_id") or ""), []).append(item)
-        for (parent, report_id), grouped in rows.items():
+                rows.setdefault((item["repeat_group"], target_key(item)), []).append(item)
+        for (parent, _), grouped in rows.items():
+            report_id = grouped[0].get("report_id") or ""
             try:
                 build_changes(fields, final + grouped, current, occurrences, check_dependencies=False)
             except ValueError as exc:
@@ -767,9 +811,10 @@ class Pipeline:
             remaining = {}
             for item in final:
                 if item["repeat_group"]:
-                    remaining.setdefault((item["repeat_group"], item.get("report_id") or ""), item)
-            for (parent, report_id), item in remaining.items():
-                occurrence_key = parent + "#" + report_id if report_id else parent
+                    remaining.setdefault((item["repeat_group"], target_key(item)), item)
+            for (parent, _), item in remaining.items():
+                report_id = item.get("report_id") or ""
+                occurrence_key = row_key(parent, item)
                 row = changes[parent][positions[occurrence_key]]
                 for missing in required_fields_missing(fields[item["field_id"]]["parent_definition"], row):
                     self.issue(task_id, "required_field_missing", {
@@ -785,9 +830,9 @@ class Pipeline:
         with self.repo.connection() as c:
             batch = c.execute("INSERT INTO write_batches(task_id,payload_json,occurrences_json,candidates_json,case_status_before,status,created_at,updated_at) VALUES(?,?,?,?,?,'prepared',?,?)", (task_id, canonical_json(changes), canonical_json(positions), canonical_json(final), str(current["case_status"]), stamp, stamp)).lastrowid
             for item in final:
-                c.execute("""INSERT INTO field_candidates(task_id,field_id,report_id,form_code,field_label,proposal_json,final_value_json,normalized_value,confidence,source_page,source_text,decision)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,'validated') ON CONFLICT(task_id,field_id,report_id) DO UPDATE SET form_code=excluded.form_code,field_label=excluded.field_label,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,normalized_value=excluded.normalized_value,decision='validated',actual_value_json=NULL""",
-                    (task_id, item["field_id"], item.get("report_id") or "", item["form_code"], item.get("field_label") or item["field_id"], canonical_json(item), canonical_json(item["final_value"]), canonical_json(item["final_value"]), item.get("confidence"), item.get("source_page"), item.get("source_text")))
+                c.execute("""INSERT INTO field_candidates(task_id,field_id,report_id,occurrence_id,form_code,field_label,proposal_json,final_value_json,normalized_value,confidence,source_page,source_text,decision)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'validated') ON CONFLICT(task_id,field_id,report_id,occurrence_id) DO UPDATE SET form_code=excluded.form_code,field_label=excluded.field_label,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,normalized_value=excluded.normalized_value,decision='validated',actual_value_json=NULL""",
+                    (task_id, *candidate_key(item), item["form_code"], item.get("field_label") or item["field_id"], canonical_json(item), canonical_json(item["final_value"]), canonical_json(item["final_value"]), item.get("confidence"), item.get("source_page"), item.get("source_text")))
         self.audit(task_id, "case.update.requested", current.get("values"), changes, operator)
         self.stage(task_id, "importing", write_status="writing", verify_status="pending", imported_field_count=self.verified_field_count(task_id))
         batch_key = digest([task["idempotency_key"], snapshot["snapshot_hash"], changes])
@@ -824,12 +869,11 @@ class Pipeline:
                 if item.get("repeat_group"):
                     parent = item["repeat_group"]
                     rows = actual.get("values", {}).get(parent, [])
-                    report_id = item.get("report_id") or ""
-                    position = positions.get(parent + "#" + report_id if report_id else parent, -1)
+                    position = positions.get(row_key(parent, item), -1)
                     value = rows[position].get(item["field_id"]) if isinstance(rows, list) and 0 <= position < len(rows) and isinstance(rows[position], dict) else None
-                c.execute("""INSERT INTO field_candidates(task_id,field_id,field_label,normalized_value,confidence,form_code,proposal_json,final_value_json,actual_value_json,decision,report_id)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,field_id,report_id) DO UPDATE SET field_label=excluded.field_label,normalized_value=excluded.normalized_value,form_code=excluded.form_code,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,actual_value_json=excluded.actual_value_json,decision=excluded.decision""",
-                    (task_id, item["field_id"], item.get("field_label") or item["field_id"], canonical_json(item["final_value"]), item.get("confidence"), item["form_code"], canonical_json(item), canonical_json(item["final_value"]), canonical_json(value), "unverified" if mismatches else "verified", item.get("report_id") or ""))
+                c.execute("""INSERT INTO field_candidates(task_id,field_id,field_label,normalized_value,confidence,form_code,proposal_json,final_value_json,actual_value_json,decision,report_id,occurrence_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,field_id,report_id,occurrence_id) DO UPDATE SET field_label=excluded.field_label,normalized_value=excluded.normalized_value,form_code=excluded.form_code,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,actual_value_json=excluded.actual_value_json,decision=excluded.decision""",
+                    (task_id, item["field_id"], item.get("field_label") or item["field_id"], canonical_json(item["final_value"]), item.get("confidence"), item["form_code"], canonical_json(item), canonical_json(item["final_value"]), canonical_json(value), "unverified" if mismatches else "verified", *target_key(item)))
         if mismatches:
             self.update(task_id, "api_failed", "verifying", write_status="accepted", verify_status="failed")
             raise AdapterError("write_not_persisted", "回读不一致字段: " + ", ".join(mismatches))
@@ -899,7 +943,7 @@ class Pipeline:
                 approved = []
                 with self.repo.connection() as c:
                     for item in items:
-                        row = c.execute("SELECT proposal_json,final_value_json FROM field_candidates WHERE task_id=? AND field_id=? AND report_id=? AND decision='verified'", (task_id, *candidate_key(item))).fetchone()
+                        row = c.execute("SELECT proposal_json,final_value_json FROM field_candidates WHERE task_id=? AND field_id=? AND report_id=? AND occurrence_id=? AND decision='verified'", (task_id, *candidate_key(item))).fetchone()
                         if not row or row["final_value_json"] is None:
                             break
                         approved.append({**json.loads(row["proposal_json"]), "final_value": json.loads(row["final_value_json"])})
@@ -981,7 +1025,7 @@ class Pipeline:
         final, legacy = [], []
         for row in rows:
             item = json.loads(row["proposal_json"] or "{}")
-            item.update(field_id=row["field_id"], report_id=row["report_id"], final_value=json.loads(row["final_value_json"]))
+            item.update(field_id=row["field_id"], report_id=item.get("report_id") or row["report_id"], occurrence_id=row["occurrence_id"], final_value=json.loads(row["final_value_json"]))
             if item.get("schema_hash") and (item["schema_hash"], item.get("schema_version")) != (snapshot["snapshot_hash"], snapshot["version_number"]):
                 if row["decision"] == "verified":
                     continue
@@ -1003,7 +1047,7 @@ class Pipeline:
                 self.issue(task_id, problem["code"], problem)
                 with self.repo.connection() as c:
                     c.execute("""UPDATE field_candidates SET decision='blocked'
-                        WHERE task_id=? AND field_id=? AND report_id=?""", (task_id, *candidate_key(problem["candidate"])))
+                        WHERE task_id=? AND field_id=? AND report_id=? AND occurrence_id=?""", (task_id, *candidate_key(problem["candidate"])))
         self.stage(task_id, "validating", ai_status="completed")
         changes = self.save_verified(task_id, project, snapshot, current, final, operator="retry") if final else []
         self.finish(task_id, bool(changes) or bool(self.verified_field_count(task_id)))
@@ -1110,17 +1154,17 @@ class Pipeline:
                 c.execute("""UPDATE review_issues SET status='superseded',updated_at=?
                     WHERE task_id=? AND status='open' AND json_extract(payload_json,'$.candidate_id') IS NOT NULL""", (now(), task_id))
             for problem in problems:
-                self.issue(task_id, problem["code"], problem)
+                self.issue(task_id, problem["code"], problem, severity=problem.get("severity", "warning"))
             self.stage(task_id, "validating", ai_status="completed")
             catalog = field_index(snapshot)
             with self.repo.connection() as c:
                 c.execute("DELETE FROM field_candidates WHERE task_id=? AND decision!='verified'", (task_id,))
                 for item in final:
-                    c.execute("INSERT INTO field_candidates(task_id,field_id,field_label,raw_value,normalized_value,confidence,source_page,source_text,form_code,proposal_json,final_value_json,decision,report_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,'validated',?) ON CONFLICT(task_id,field_id,report_id) DO UPDATE SET field_label=excluded.field_label,raw_value=excluded.raw_value,normalized_value=excluded.normalized_value,confidence=excluded.confidence,source_page=excluded.source_page,source_text=excluded.source_text,form_code=excluded.form_code,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,decision=excluded.decision", (task_id, item["field_id"], item["field_label"], canonical_json(item.get("raw_value")), canonical_json(item["final_value"]), item["confidence"], item.get("source_page"), item.get("source_text"), item["form_code"], canonical_json(item), canonical_json(item["final_value"]), item.get("report_id") or ""))
+                    c.execute("INSERT INTO field_candidates(task_id,field_id,field_label,raw_value,normalized_value,confidence,source_page,source_text,form_code,proposal_json,final_value_json,decision,report_id,occurrence_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,'validated',?,?) ON CONFLICT(task_id,field_id,report_id,occurrence_id) DO UPDATE SET field_label=excluded.field_label,raw_value=excluded.raw_value,normalized_value=excluded.normalized_value,confidence=excluded.confidence,source_page=excluded.source_page,source_text=excluded.source_text,form_code=excluded.form_code,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,decision=excluded.decision", (task_id, item["field_id"], item["field_label"], canonical_json(item.get("raw_value")), canonical_json(item["final_value"]), item["confidence"], item.get("source_page"), item.get("source_text"), item["form_code"], canonical_json(item), canonical_json(item["final_value"]), *target_key(item)))
             # Only confirmed candidates justify form links; never use project code.
             linked_pages = {}
             for image in images:
-                wanted = {x["form_code"] for x in final if image["page"] in x.get("report_pages", [x.get("source_page")])}
+                wanted = {x["form_code"] for x in final if image["page"] in evidence_pages(x)}
                 forms = [{"code": code, "name": next((" / ".join(x["form_path"][:-1]) for x in catalog.values() if x["form_code"] == code), code)} for code in sorted(wanted - set(image["linked"]))]
                 try:
                     if forms:

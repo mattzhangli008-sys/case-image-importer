@@ -88,3 +88,4 @@ LLM 默认读取超时为 600 秒，连接超时为 15 秒；读取超时可在�
 
 审查某个任务时，先看 `status`、`error_code`、`error_message`，再看 `steps`、`audits` 和 `case.update.verified` 事件。旧任务在修复前已标记为成功的记录不会自动重新回读，建议对其执行“回放/重试”以获得新的核验结果。
 
+病例导入 V3 的规则配置、离线验收和平台联调步骤见[实施记录](docs/import-v3.md)。

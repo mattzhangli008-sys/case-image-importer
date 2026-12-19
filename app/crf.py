@@ -8,6 +8,8 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from .write_plan import row_key
+
 IDENTITY_FIELDS = {"case_no", "id", "_id", "case_id", "case_status", "del_token", "create_id", "update_id", "create_time", "update_time", "uid"}
 
 
@@ -31,15 +33,21 @@ def unwrap(payload: Any, key: str = "") -> Any:
     return payload.get(key, payload) if key and isinstance(payload, dict) else payload
 
 
-def build_snapshot(version: dict, schema: Any, template: Any, dictionary: Any) -> dict:
+def build_snapshot(version: dict, schema: Any, template: Any, dictionary: Any, *, rules=None) -> dict:
     hashes = [digest(schema), digest(template), digest(dictionary)]
-    return {
+    snapshot = {
         "dr_code": str(version.get("code") or version.get("dr_code") or ""),
         "version_number": str(version.get("version_number") or version.get("version") or "unknown"),
         "form_id": version.get("form_id"), "crf_update_time": version.get("crf_update_time") or version.get("update_time"),
         "schema_hash": hashes[0], "template_hash": hashes[1], "dict_hash": hashes[2], "snapshot_hash": digest(hashes),
         "schema": schema, "template": template, "dict": dictionary,
     }
+    if rules is None and isinstance(template, dict):
+        rules = template.get("import_rules")
+    if rules is not None:
+        snapshot.update(import_rules=rules, snapshot_hash=digest([*hashes, digest(rules)]))
+        snapshot["element_map"] = {f["element_id"]: f["field_id"] for f in normalize_fields(snapshot) if "policy" in f}
+    return snapshot
 
 
 def entries(node):
@@ -124,6 +132,9 @@ def normalize_fields(snapshot: dict) -> list[dict]:
     ids = [x["field_id"] for x in result]
     if len(ids) != len(set(ids)):
         raise ValueError("CRF 模板包含重复字段 ID")
+    if "import_rules" in snapshot:
+        from .template_rules import compile_rules
+        compile_rules(snapshot, result)
     return result
 
 
@@ -232,19 +243,60 @@ class FieldDependencyError(ValueError):
         super().__init__(message + ": " + candidate["field_id"])
 
 
+def resolve_position(field, item, current, positions):
+    """A configured key must also agree with the last verified array slot."""
+    parent = field["repeat_group"]
+    key = row_key(parent, item)
+    index = positions.get(key)
+    keys = field.get("key_fields")
+    if not keys:
+        return index
+    ref = item.get("occurrence_id")
+    if not ref:
+        raise ValueError("缺少实例编号")
+    rows = current.get("values", {}).get(parent) or []
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("实例列表结构无效")
+    matches = []
+    for i, row in enumerate(rows):
+        parts = [plain_value(row.get(k)) for k in keys]
+        if any(p is None or not str(p).strip() for p in parts):
+            continue
+        identity = str(parts[0]) if len(keys) == 1 else canonical_json(list(map(str, parts)))
+        if identity == ref:
+            matches.append(i)
+    if len(matches) > 1 or index is not None and index < len(rows) and matches != [index]:
+        raise ValueError("实例编号重复或原位置已变化")
+    if matches and index is not None and matches[0] != index:
+        raise ValueError("实例位置已变化")
+    return matches[0] if matches else index
+
+
 def build_changes(fields: dict, final: list[dict], current: dict, occurrences: dict | None = None, *, check_dependencies: bool = True) -> tuple[dict, dict]:
-    """Append once per report/group; known task occurrences are edited in place."""
+    """Append once per target/group; known task occurrences are edited in place."""
     changes, rows, positions = {}, {}, dict(occurrences or {})
+    representatives = {}
     for candidate in final:
         definition = fields[candidate["field_id"]]
+        if definition.get("projection_only") or definition.get("policy", {}).get("role") == "derived":
+            raise FieldDependencyError(candidate, "只读字段禁止提交")
         value, error = validate_value(definition, candidate["final_value"])
         if error:
             raise ValueError("字段值写入前校验失败: " + candidate["field_id"])
         parent = definition.get("repeat_group")
         if parent:
-            report_id = candidate.get("report_id") or ""
-            row_key = parent + "#" + report_id if report_id else parent
-            rows.setdefault(parent, {}).setdefault(row_key, {})[definition["field_id"]] = value
+            key = row_key(parent, candidate)
+            representatives.setdefault(key, candidate)
+            if definition.get("match") == "explicit" and not candidate.get("occurrence_id"):
+                raise ValueError("未确定实例编号")
+            index = resolve_position(definition, candidate, current, positions)
+            if index is not None:
+                positions[key] = index
+            row = rows.setdefault(parent, {}).setdefault(key, {})
+            code = definition["field_id"]
+            if code in row and not same_value(definition, row[code], value):
+                raise ValueError("同一实例存在冲突值: " + code)
+            row[code] = value
         else:
             changes[definition["field_id"]] = value
     for parent, report_rows in rows.items():
@@ -294,6 +346,20 @@ def build_changes(fields: dict, final: list[dict], current: dict, occurrences: d
                     if option is None:
                         raise ValueError("自增组没有可用序号")
                     row[key] = existing[index].get(key, option) if index < len(existing) else option
+            representative = representatives[occurrence_key]
+            config = fields[representative["field_id"]]
+            if check_dependencies and config.get("match") == "explicit":
+                merged = {**(existing[index] if index < len(existing) else {}), **row}
+                keys = config["key_fields"]
+                if keys:
+                    parts = ["" if is_null_value(merged.get(k)) else str(plain_value(merged[k])) for k in keys]
+                    ref = parts[0] if len(parts) == 1 else canonical_json(parts)
+                    if not all(parts) or row_key(parent, {"occurrence_id": ref}) != occurrence_key:
+                        raise FieldDependencyError(representative, "实例键不完整或不一致")
+                link = config.get("parent_link")
+                if (link and not plain_value(merged.get(link)) or
+                        not any(validate_value(fields[k], merged.get(k))[1] is None for k in config["fact_fields"])):
+                    raise FieldDependencyError(representative, "缺少有效事实或父关联")
             if index == len(existing):
                 existing.append(row)
             else:
@@ -312,8 +378,7 @@ def build_changes(fields: dict, final: list[dict], current: dict, occurrences: d
         parent = definition.get("repeat_group")
         values = {**current.get("values", {}), **changes}
         if parent:
-            report_id = candidate.get("report_id") or ""
-            occurrence_key = parent + "#" + report_id if report_id else parent
+            occurrence_key = row_key(parent, candidate)
             values.update(changes[parent][positions[occurrence_key]])
         for condition in dependencies:
             if not isinstance(condition, dict) or not condition.get("field_code") or "value" not in condition:
