@@ -23,6 +23,24 @@
 `setup-python.bat` 重建。Windows 虚拟环境会记录创建它的 Python 安装位置，不能直接
 跨电脑复制使用；新电脑需先安装 Python 3.11，供脚本在本机重建虚拟环境。
 
+### Windows 服务器从 Git 同步代码
+
+服务器需安装 Git for Windows，能访问本项目的 GitHub 仓库，并已有 Python 3.11。脚本优先使用项目的 `.venv`。首次接入无需手动执行 `git init`，也无需迁移数据目录。
+
+1. 等待导入任务结束，把 [sync.bat](sync.bat) 单独复制到原项目目录，与 `requirements.txt` 和 `app` 同级。首次运行需要对项目目录及其父目录有写权限。
+2. 双击 `sync.bat`，如 Git 提示登录，使用有仓库读取权限的账号。脚本从 [GitHub 仓库](https://github.com/mattzhangli008-sys/case-image-importer) 拉取 `main`。首次运行会将仓库同名的旧文件备份到项目旁的 `case-image-importer-backup-时间戳-随机串` 目录，再用仓库版本覆盖这些文件。**服务器上单独修改过的代码也会被替换**，请从备份核对需要保留的改动。其它旧文件会留在原处。
+3. 显示 `Synced to` 表示代码已更新。若依赖有变化，在项目目录执行 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。确认没有进行中的任务后运行 `restart.bat`，自定义端口请带上原端口号。显示 `Already up to date` 时无需因本次同步重启。
+
+脚本保留本机 `.env`、`data\`、`outputs\`、`.venv\`、SQLite 数据库和日志。首次备份仅包含被替换的文件，不含病例数据库。后续同步只允许 `main` 快进更新。已跟踪文件有本地改动、分支不符或有冲突时会停止，可用 `git status` 检查。若上次强制中断后提示 `.sync-in-progress`，确认没有同步进程后再移除该空目录。
+
+如需定时同步，先用计划任务的运行账号手动同步一次，确认 Git 无需交互登录。在 Windows 任务计划程序中选择业务空闲时段，程序填 `cmd.exe`，参数示例如下，路径按实际安装位置修改。
+
+```bat
+/d /c call "D:\localdeploy\case-image-importer\sync.bat" --no-pause
+```
+
+`--no-pause` 跳过按键等待，成功返回 0，失败返回非零。脚本只从远端获取代码，不会向仓库提交文件、安装依赖或自动重启服务。
+
 ### 手动启动（兼容旧流程）
 
 ```powershell
