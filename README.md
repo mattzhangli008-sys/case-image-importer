@@ -31,7 +31,7 @@
 2. 双击 `sync.bat`，如 Git 提示登录，使用有仓库读取权限的账号。脚本从 [GitHub 仓库](https://github.com/mattzhangli008-sys/case-image-importer) 拉取 `main`。首次运行会将仓库同名的旧文件备份到项目旁的 `case-image-importer-backup-时间戳-随机串` 目录，再用仓库版本覆盖这些文件。**服务器上单独修改过的代码也会被替换**，请从备份核对需要保留的改动。其它旧文件会留在原处。
 3. 显示 `Synced to` 表示代码已更新。若依赖有变化，在项目目录执行 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。确认没有进行中的任务后运行 `restart.bat`，自定义端口请带上原端口号。显示 `Already up to date` 时无需因本次同步重启。
 
-脚本保留本机 `.env`、`data\`、`outputs\`、`.venv\`、SQLite 数据库和日志。首次备份仅包含被替换的文件，不含病例数据库。后续同步只允许 `main` 快进更新。已跟踪文件有本地改动、分支不符或有冲突时会停止，可用 `git status` 检查。若上次强制中断后提示 `.sync-in-progress`，确认没有同步进程后再移除该空目录。
+脚本保留本机 `.env`、`data\`、`outputs\`、`.venv\`、SQLite 数据库和日志。首次备份仅包含被替换的文件，不含病例数据库。后续同步只允许 `main` 快进更新。若已跟踪代码有本地改动，脚本会先把改动保存在 Git stash，再更新到远端版本；这些改动不会自动覆盖新版代码。若服务器仍运行旧版脚本并报 `Local changes detected`，可先执行 `git stash push -m before-sync`，再重跑 `sync.bat`。可运行 `git stash list` 查看备份，并用 `git stash show -p "stash@{0}"` 检查内容。需要恢复时先人工核对，再运行 `git stash apply --index "stash@{0}"`。若分支不符、存在本地提交或有未跟踪文件冲突，同步仍会停止。若上次强制中断后提示 `.sync-in-progress`，确认没有同步进程后再移除该空目录。
 
 如需定时同步，先用计划任务的运行账号手动同步一次，确认 Git 无需交互登录。在 Windows 任务计划程序中选择业务空闲时段，程序填 `cmd.exe`，参数示例如下，路径按实际安装位置修改。
 

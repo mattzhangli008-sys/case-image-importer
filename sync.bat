@@ -81,6 +81,14 @@ def bootstrap():
             raise
 
 
+def restore_stash(stash):
+    try:
+        git(ROOT, "stash", "apply", "--index", stash)
+        print("Restored the local tracked changes after the update failed.", flush=True)
+    except (OSError, subprocess.CalledProcessError) as restore_error:
+        print(f"Local changes remain preserved in stash {stash}; restore manually if needed: {restore_error}", flush=True)
+
+
 def update():
     if not (ROOT / ".git").is_dir() or git(ROOT, "rev-parse", "--show-prefix"):
         raise RuntimeError("Expected a standalone Git checkout.")
@@ -88,20 +96,34 @@ def update():
         raise RuntimeError("Unexpected origin. Check git remote -v before syncing.")
     if git(ROOT, "branch", "--show-current") != BRANCH:
         raise RuntimeError("Expected branch main. No branches were switched.")
-    if git(ROOT, "status", "--porcelain", "--untracked-files=no"):
-        raise RuntimeError("Local changes detected. Review git status before syncing.")
 
     print("Checking origin/main ...", flush=True)
     git(ROOT, "fetch", "origin", f"refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}")
     old = git(ROOT, "rev-parse", "HEAD")
     new = git(ROOT, "rev-parse", f"refs/remotes/origin/{BRANCH}")
-    if old == new:
-        print(f"Already up to date ({old[:12]}).")
-        return False
-    if git(ROOT, "merge-base", old, new) != old:
+    if old != new and git(ROOT, "merge-base", old, new) != old:
         raise RuntimeError("Local commits or rewritten history. Cannot fast-forward safely.")
     previous = checked_files(ROOT, old)
     incoming = checked_files(ROOT, new)
+
+    # Keep local tracked edits recoverable, then let the deployment match origin/main.
+    saved_stash = None
+    if git(ROOT, "status", "--porcelain", "--untracked-files=no"):
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        print("Saving tracked local changes to a Git stash ...", flush=True)
+        git(ROOT, "stash", "push", "-m", f"case-image-importer sync backup {stamp}")
+        saved_stash = git(ROOT, "rev-parse", "refs/stash")
+        print(f"Local changes preserved in stash {saved_stash[:12]}.", flush=True)
+        try:
+            git(ROOT, "reset", "--hard", old)
+        except BaseException:
+            restore_stash(saved_stash)
+            raise
+
+    if old == new:
+        print(f"Already up to date ({old[:12]}).")
+        return False
+
     # The first deployment may predate the commit adding this launcher.
     launcher = Path("sync.bat")
     saved = None
@@ -115,6 +137,8 @@ def update():
     except BaseException:
         if saved and not (ROOT / launcher).exists():
             saved.rename(ROOT / launcher)
+        if saved_stash:
+            restore_stash(saved_stash)
         raise
     return True
 

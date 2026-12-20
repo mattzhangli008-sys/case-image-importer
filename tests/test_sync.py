@@ -94,11 +94,39 @@ class SyncTests(unittest.TestCase):
         self.assertFalse((self.server / ".git").exists())
         self.assertFalse((self.server / ".gitignore").exists())
 
-    def test_dirty_checkout(self):
+    def test_dirty_checkout_is_backed_up_and_updated(self):
         self.sync()
         (self.server / "app/main.py").write_text("local")
-        self.assertIn(b"Local changes", self.sync(False))
+        (self.origin / "app/main.py").write_text("two")
+        self.commit()
+        output = self.sync()
+        self.assertIn(b"Local changes preserved in stash", output)
+        self.assertEqual((self.server / "app/main.py").read_text(), "two")
+        saved = self.git(self.server, "rev-parse", "refs/stash")
+        patch = self.git(self.server, "stash", "show", "-p", saved)
+        self.assertIn("+local", patch)
+        self.assertEqual(self.git(self.server, "rev-parse", "HEAD"), self.git(self.origin, "rev-parse", "HEAD"))
+
+    def test_dirty_checkout_with_no_remote_update_is_cleaned(self):
+        self.sync()
+        (self.server / "app/main.py").write_text("local")
+        output = self.sync()
+        self.assertIn(b"Local changes preserved in stash", output)
+        self.assertIn(b"Already up to date", output)
+        self.assertEqual((self.server / "app/main.py").read_text(), "one")
+        self.assertTrue(self.git(self.server, "rev-parse", "refs/stash"))
+
+    def test_failed_update_restores_stashed_changes(self):
+        self.sync()
+        (self.server / "app/main.py").write_text("local")
+        (self.server / "collision.local").write_text("keep")
+        (self.origin / "app/main.py").write_text("two")
+        (self.origin / "collision.local").write_text("remote")
+        self.commit()
+        output = self.sync(False)
+        self.assertIn(b"Restored the local tracked changes", output)
         self.assertEqual((self.server / "app/main.py").read_text(), "local")
+        self.assertTrue(self.git(self.server, "rev-parse", "refs/stash"))
 
     def test_protected_file_before_and_after_bootstrap(self):
         (self.origin / ".env").write_text("unsafe")
