@@ -305,9 +305,12 @@ def test_pdf_falls_back_to_individual_pages_when_report_grouping_fails(runtime):
     with patch("app.pipeline.LLMClient.propose", side_effect=propose):
         p.run(task)
 
-    assert p.task(task)["status"] == "needs_review"
-    b.save.assert_not_called()
+    assert p.task(task)["status"] == "succeeded"
+    b.save.assert_called_once()
+    assert state["values"] == {"age": 56}
     with p.repo.connection() as c:
+        written = json.loads(c.execute("SELECT proposal_json FROM field_candidates WHERE decision='verified'").fetchone()[0])
+        assert {s["source_page"] for s in written["sources"]} == {1, 2}
         groups = json.loads(c.execute("SELECT report_groups_json FROM tasks WHERE id=?", (task,)).fetchone()[0])
         fallback_events = c.execute("SELECT count(*) FROM events WHERE task_id=? AND kind='reports.grouping_fallback'", (task,)).fetchone()[0]
     assert [group["pages"] for group in groups] == [[1], [2]]
@@ -595,9 +598,10 @@ def test_truncated_batch_is_split_and_retried(runtime, failure_code):
     with patch('app.pipeline.LLMClient.propose',side_effect=propose):
         p.run(task)
     assert len(suggest_calls)==3
-    assert p.task(task)['status']=='needs_review'
-    assert len(main.fetch_task(task)["assessments"]) == 2
-    b.save.assert_not_called()
+    assert p.task(task)['status']=='succeeded'
+    assert {x["disposition"] for x in main.fetch_task(task)["assessments"]} == {"auto", "duplicate"}
+    assert state["values"] == {"age": 56}
+    b.save.assert_called_once()
     with p.repo.connection() as c:
         statuses=[x[0] for x in c.execute("select status from ai_runs where phase='suggest' order by id")]
         assert c.execute("select count(*) from events where task_id=? and kind='ai.suggest.batch_split'",(task,)).fetchone()[0]==1

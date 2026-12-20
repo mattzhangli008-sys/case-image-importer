@@ -76,6 +76,10 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
         has_rows = any(fields.get(item["field_id"], {}).get("repeat_group") for item in component)
         forms = {fields.get(item["field_id"], {}).get("form_code", item.get("form_code", "")) for item in component}
         if has_rows or len(forms) != 1:
+            # Use source order for new rows even when the model emits columns
+            # or old pending items out of order. Existing positions stay pinned.
+            if all(x.get("mapped_by") == "source_row" for x in component):
+                component.sort(key=lambda x: (x.get("source_page") or 0, x.get("layout", {}).get("start", 0)))
             batches.append(component)
             continue
         form = next(iter(forms))

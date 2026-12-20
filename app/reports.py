@@ -7,7 +7,7 @@ from .crf import same_value, validate_value
 from .write_plan import candidate_key, target_key
 
 
-def numbered_field_candidates(fields, pages):
+def numbered_field_candidates(fields, pages, *, include_single=False):
     """Diagnostic clues only. Match template labels without assuming a table layout."""
     labels = defaultdict(list)
     for field in fields.values():
@@ -40,8 +40,8 @@ def numbered_field_candidates(fields, pages):
                 field_id=code, form_code=field["form_code"], source_page=page["page"],
                 source_text="".join(lines[i:i+3]).strip(), raw_value=raw, proposed_value=value,
                 confidence=0, action="review", issue_codes=["column_uncertain"],
-                reason="编号行包含模板字段名，未确定该行的列对应关系"))
-    return [row for matches in by_group.values() if len(matches) > 1
+                numbered_clue=True, reason="编号行包含模板字段名，未确定该行的列对应关系"))
+    return [row for matches in by_group.values() if include_single or len(matches) > 1
             for rows in matches.values() for row in rows]
 
 
@@ -69,7 +69,8 @@ def reconcile_candidates(fields, items):
 
     slots = defaultdict(list)
     for item in items:
-        slots[candidate_key(item)].append(item)
+        if not item.get("numbered_clue"):
+            slots[candidate_key(item)].append(item)
         item["sources"] = [{k: item.get(k) for k in
                             ("source_report", "source_page", "source_text", "confidence", "layout", "source_kind")}]
 
@@ -86,7 +87,7 @@ def reconcile_candidates(fields, items):
         if any("multiple_objects" in x["reasons"] for x in suggestions):
             conflicts[scope(suggestions[0])] = "multiple_objects"
         elif len(suggestions) > 1 and (ref or len({x["source_report"] for x in suggestions}) > 1):
-            values = [validate_value(field, x.get("proposed_value")) for x in suggestions]
+            values = [validate_value(field, x.get("final_value", x.get("proposed_value"))) for x in suggestions]
             if any(err or not same_value(field, values[0][0], v) for v, err in values):
                 conflicts[scope(suggestions[0])] = "cross_report_conflict"
     for item in items:
@@ -107,9 +108,13 @@ def reconcile_candidates(fields, items):
             field = fields[item["field_id"]]
             if item.get("mapped_by") == "source_row":
                 present = eligible[field["repeat_group"], target_key(item)]
-                if len(present) < 2:
-                    hold(item, "missing_fact")
+                required = item.get("required_cells", [])
+                if not present.issuperset(required):
+                    hold(item, "required_field_missing")
                     changed = True
+            if item.get("row_anchor") and item["row_anchor"] not in eligible[field["repeat_group"], target_key(item)]:
+                hold(item, "missing_identity")
+                changed = True
             if field.get("match") == "explicit":
                 present = eligible[field["repeat_group"], target_key(item)]
                 required = field["key_fields"] + ([field["parent_link"]] if field.get("parent_link") else [])

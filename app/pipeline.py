@@ -12,14 +12,14 @@ from .crf import resolve_position, FieldDependencyError, canonical_json, digest,
 from .db import now
 from .decisions import outcomes, hold, problem_for
 from .reports import report_groups, reconcile_candidates, numbered_field_candidates
-from .row_mapping import assess_report, protect_prior_writes
+from .row_mapping import assess_report, page_boxes, protect_prior_writes, recover_permutations
 from .token_budget import estimate_text_tokens
 from .write_plan import candidate_key, plan_write_batches, row_key, target_key
 
 
 _MULTI_SELECT_TYPES = {"checkbox", "multiselect", "multi_select", "select-multiple", "select_multiple", "multiple_select", "select-multi"}
 _LARGE_FORM_FIELD_THRESHOLD = 500
-_PROMPT_VERSION = "crf-template-v12"
+_PROMPT_VERSION = "crf-template-v13"
 _SUGGEST_INVALID_OUTPUT_RETRIES = 3
 _CASE_WRITE_LOCKS = [threading.RLock() for _ in range(64)]
 
@@ -524,14 +524,15 @@ class Pipeline:
 
         for group in groups:
             accumulated = results_by_report[group["id"]]
-            if any(
-                item.get("field_id") in fields
-                and validate_value(fields[item["field_id"]], item.get("proposed_value"))[1] is None
-                for item in accumulated["candidates"]
-            ):
+            present = {(item["field_id"], item["source_page"]) for item in accumulated["candidates"]
+                       if item.get("field_id") in fields
+                       and validate_value(fields[item["field_id"]], item.get("proposed_value"))[1] is None}
+            if present and (client.mode != "smart" or not client.s.llm_review_coverage):
                 continue
             selected_pages = [page for page in pages if page["page"] in group["pages"]]
-            recovered = [] if snapshot.get("import_rules") else numbered_field_candidates(fields, selected_pages)
+            recovered = [] if snapshot.get("import_rules") else numbered_field_candidates(
+                fields, selected_pages, include_single=client.mode == "smart" and client.s.llm_review_coverage)
+            recovered = [x for x in recovered if (x["field_id"], x["source_page"]) not in present]
             if recovered:
                 accumulated["candidates"].extend(recovered)
                 self.repo.save_event("report.numbered_values_recovered", {
@@ -567,9 +568,15 @@ class Pipeline:
         return self._assess_reports(task_id, snapshot, current, pages, groups, results_by_report, problems)
 
     @staticmethod
-    def _input_key(snapshot, pages, groups):
-        return digest([snapshot["snapshot_hash"], snapshot["version_number"], snapshot.get("form_id"),
-                       compact_ocr({"pages":pages}), groups])
+    def _input_key(snapshot, pages, groups, *, legacy=False, first_v13=False):
+        parts = [snapshot["snapshot_hash"], snapshot["version_number"], snapshot.get("form_id"),
+                 compact_ocr({"pages":pages}), groups]
+        if not legacy:
+            scores = {}
+            parts.append(page_boxes(pages, drop_blank=not first_v13, scores=scores))
+            if not first_v13:
+                parts.append(scores)
+        return digest(parts)
 
     def _save_proposals(self, task_id, snapshot, pages, groups, proposals):
         key = self._input_key(snapshot, pages, groups)
@@ -583,8 +590,12 @@ class Pipeline:
         with self.repo.connection() as c:
             cached = c.execute("SELECT * FROM saved_proposals WHERE task_id=?", (task_id,)).fetchone()
             if cached:
-                if self._input_key(snapshot, pages, groups) != cached["input_hash"]:
-                    raise AdapterError("saved_inputs_changed", "原始 OCR、分组或模板发生变化，请重试匹配")
+                key = self._input_key(snapshot, pages, groups)
+                if key != cached["input_hash"]:
+                    if cached["input_hash"] not in (self._input_key(snapshot, pages, groups, legacy=True),
+                                                    self._input_key(snapshot, pages, groups, first_v13=True)):
+                        raise AdapterError("saved_inputs_changed", "原始 OCR、分组或模板发生变化，请重试匹配")
+                    c.execute("UPDATE saved_proposals SET input_hash=? WHERE task_id=?", (key, task_id))
                 return json.loads(cached["proposals_json"])
             runs = [dict(input=json.loads(r[0]), output=json.loads(r[1])) for r in c.execute(
                 """SELECT input_json,output_json FROM ai_runs WHERE task_id=? AND phase='suggest'
@@ -600,8 +611,16 @@ class Pipeline:
     def _assess_reports(self, task_id, snapshot, current, pages, groups, results_by_report, problems):
         fields = field_index(snapshot)
         items = []
-        positions = self.current_occurrences(task_id)
+        # Re-evaluation must not recreate a cleared value, or add a detail
+        # record for a measurement already written to the original form.
+        with self.repo.connection() as c:
+            prior = [json.loads(r[0]) for r in c.execute(
+                "SELECT proposal_json FROM field_candidates WHERE task_id=? AND decision='verified' AND proposal_json IS NOT NULL",
+                (task_id,))]
+        positions = recover_permutations(fields, prior, current, self.current_occurrences(task_id))
         page_text = {page["page"]: page["text"] for page in pages}
+        scores = {}
+        boxes = page_boxes(pages, scores=scores)
         for group in groups:
             for note in results_by_report[group["id"]]["issues"]:
                 if isinstance(note, dict):
@@ -613,13 +632,8 @@ class Pipeline:
                     self.repo.save_event("report.notice", {"report_id": group["id"], "field_id": target,
                                                           "code": code}, task_id)
             items.extend(assess_report(fields, current, results_by_report[group["id"]],
-                                       self.s.confidence_threshold, page_text, group, positions))
-        # Re-evaluation must not recreate a cleared value, or add a detail
-        # record for a measurement already written to the original form.
-        with self.repo.connection() as c:
-            prior = [json.loads(r[0]) for r in c.execute(
-                "SELECT proposal_json FROM field_candidates WHERE task_id=? AND decision='verified' AND proposal_json IS NOT NULL",
-                (task_id,))]
+                                       self.s.confidence_threshold, page_text, group, positions, boxes,
+                                       None if snapshot.get("import_rules") else scores))
         protect_prior_writes(fields, items, prior, current, positions)
         self.record_assessments(task_id, snapshot, items)
         final, blocked = outcomes(items)
@@ -639,6 +653,11 @@ class Pipeline:
                     resolved.setdefault(candidate_key(prior), []).append((row["id"], prior, resolution))
             for item in items:
                 history = resolved.get(candidate_key(item), [])
+                # A previously unresolved row can acquire a source position on
+                # upgrade. A report-level manual blank still protects that field.
+                if item.get("mapped_by") == "source_row":
+                    legacy = (item["field_id"], item["source_report"], "")
+                    history = resolved.get(legacy, []) + history
                 for issue_id, prior, resolution in reversed(history):
                     if (prior.get("proposed_value") == item.get("proposed_value")
                             and prior.get("source_page") == item.get("source_page")
@@ -744,18 +763,27 @@ class Pipeline:
                 current = self.business.current_case(task["case_id"], project, strict=True)
                 positions = self.current_occurrences(task_id, allow_unverified=operator != "auto")
                 pending, skipped = [], []
+                # A remote sort or deletion after assessment invalidates that
+                # occurrence even if the cell we intend to fill is still empty.
+                refs = {x["occurrence_id"] for x in batch if x.get("mapped_by") == "source_row"}
+                if refs and operator == "auto":
+                    positions = recover_permutations(fields, known.values(), current, positions)
+                moved = {x["occurrence_id"] for x in known.values()
+                         if x.get("occurrence_id") in refs and x.get("mapped_by") == "source_row"
+                         and not self.candidate_persisted(fields, x, current, positions)}
                 for item in batch:
                     prior = known.get(candidate_key(item))
                     expected, error = validate_value(fields.get(item["field_id"], {}), item.get("final_value"))
                     got = self.candidate_actual(fields, item, current, positions)
-                    if not error and self.candidate_persisted(fields, item, current, positions):
+                    displaced = item.get("occurrence_id") in moved
+                    if not displaced and not error and self.candidate_persisted(fields, item, current, positions):
                         skipped.append({**item, "final_value": expected})
                         continue
                     manual = item.get("disposition") == "manual"
                     changed = got != item.get("current_value") if manual else got not in (None, "", [], {})
                     if (operator == "retry" or operator == "auto" and item.get("occurrence_id")) and prior and prior["final_value"] == expected:
                         changed = True
-                    if changed and not error:
+                    if (displaced or changed) and not error:
                         if operator not in {"auto", "retry"}:
                             raise AdapterError("conflict", "提交前病例值已改变，请重新复核")
                         issue_item = {**item, "current_value": got, "reasons": []}
@@ -770,7 +798,7 @@ class Pipeline:
                 self.mark_candidates_verified(task_id, fields, skipped, current, positions)
                 self.repo.save_event("write.batch.started", {"number": number, "total": len(batches), "candidate_count": len(pending), "reused_count": len(skipped)}, task_id)
                 if pending:
-                    changed = self._save_batch_verified(task_id, project, snapshot, current, pending, operator)
+                    changed = self._save_batch_verified(task_id, project, snapshot, current, pending, positions, operator)
                     written.extend(key for key in changed if key not in written)
                 completed += 1
                 self.repo.save_event("write.batch.completed", {"number": number, "total": len(batches), "verified_field_count": self.verified_field_count(task_id)}, task_id)
@@ -799,7 +827,7 @@ class Pipeline:
             self.update(task_id, "verifying", "verifying", write_status="verified", verify_status="verified", imported_field_count=count)
         return written
 
-    def _save_batch_verified(self, task_id, project, snapshot, current, final, operator="auto"):
+    def _save_batch_verified(self, task_id, project, snapshot, current, final, occurrences, operator="auto"):
         fields = field_index(snapshot)
         task = self.task(task_id)
         normalized = []
@@ -826,7 +854,6 @@ class Pipeline:
                 mark_skipped(item)
                 continue
             normalized.append({**item, "final_value": value, "repeat_group": definition.get("repeat_group")})
-        occurrences = self.current_occurrences(task_id, allow_unverified=operator != "auto")
         final = [item for item in normalized if not item["repeat_group"]]
         rows = {}
         for item in normalized:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 import re
-from .crf import field_index, validate_value, same_value, canonical_json, is_null_value, plain_value, resolve_position
+from .crf import required_fields_missing, field_index, validate_value, same_value, canonical_json, is_null_value, plain_value, resolve_position
 
 
 def evidence_key(candidate):
@@ -44,6 +44,7 @@ def disputed_codes(snapshot: dict, current: dict, proposal: dict, threshold: flo
 
 MESSAGES = {
     "missing_identity": "缺少可靠实例编号或证据不符",
+    "required_field_missing": "该行缺少模板要求的必填字段",
     "missing_fact": "缺少该记录要求的有效事实",
     "semantic_mismatch": "来源、概念、单位或原文与模板规则不一致",
     "projection_only": "兼容或派生字段仅供对照",
@@ -112,17 +113,97 @@ def locate_evidence(text, quote):
     return None
 
 
+def _text_fragments(text, quote, field, candidate):
+    """Match a quoted list of literal text fragments on one page, in order.
+
+    Do not use disconnected evidence for measurements, dates, keys, enums,
+    inferred summaries, or multiple table cells.
+    """
+    value = plain_value(candidate.get("proposed_value"))
+    if (field.get("data_type") not in {"string", "text"} or field.get("options")
+            or field.get("show_type") in {"date", "date-time"} or field.get("policy")
+            or field.get("unit") or candidate.get("occurrence_id") or candidate.get("source_kind") == "table"
+            or not isinstance(value, str) or value != plain_value(candidate.get("raw_value"))
+            or re.search(r"[|\t]", quote)):
+        return None
+    chunks = re.split(r"(?:\.{3,}|…+)", quote)
+    parts = re.split(r"[,，;；]\s*", value)
+    if len(parts) < 2:
+        return None
+    # A labelled list can wrap around a footer. Each value must match its
+    # own literal line, and its label must appear exactly once on the page.
+    if len(chunks) == 1:
+        label = field.get("label", "")
+        if (not label or text.count(label) != 1 or not quote.startswith((label+"：", label+":"))
+                or quote[len(label)+1:].split() != parts):
+            return None
+        chunks = [quote[:len(label)+1] + parts[0], *parts[1:]]
+        if any(s not in text.splitlines() for s in chunks):
+            return None
+    if len(chunks) != len(parts):
+        return None
+    spans = []
+    for part, chunk in zip(parts, chunks):
+        if (len(part) < 4 or not any(c.isalpha() for c in part)
+                or chunk.count(part) != 1 or re.search(r"\d{4}[-/.年]\d", chunk)):
+            return None
+        actual = locate_evidence(text, chunk.strip())
+        if not actual or text.count(actual) != 1 or part not in actual or "\n" in actual:
+            return None
+        start = text.index(actual)
+        end = start + len(actual)
+        if spans:
+            gap = text[spans[-1]["end"]:start]
+            if (start < spans[-1]["end"] or len(gap) > 120 or gap.count("\n") > 3
+                    or re.search(r"[|\t]|\n\s*\n|\d{4}[-/.年]\d", gap)):
+                return None
+        spans.append({"start": start, "end": end, "text": actual})
+    return spans
+
+
 def issue_applies(reason, code, ref):
     name = reason.get("code") if isinstance(reason, dict) else reason.partition(":")[0]
     if name in {"identity_uncertain", "patient_identity_uncertain", "patient_mismatch", "identity_conflict"}:
         return False
     if isinstance(reason, dict):
-        if reason.get("code") not in {"missing", "field_uncertain", "ocr_uncertain"} or not reason.get("field_id"):
+        if reason.get("code") not in {"missing", "field_uncertain", "ocr_uncertain", "column_uncertain", "mapping_ambiguous"} or not reason.get("field_id"):
             return True
         return reason["field_id"] == code and (not reason.get("occurrence_id") or reason["occurrence_id"] == ref)
     # Only the documented, low-risk missing-field notice may narrow its scope.
     prefix, _, target = reason.partition(":")
     return prefix != "missing" or not target or target == code
+
+
+def _report_notices(candidate, issues, candidates):
+    """Scope report diagnostics only for a proven cell in an identified row.
+
+    Keep all original notices in report_notices. Candidate-level warnings,
+    named occurrences, and unresolved evidence always retain their force.
+    """
+    if not (candidate.get("cell_verified") and candidate.get("row_anchor")
+            and candidate.get("layout", {}).get("geometry")):
+        return issues
+    relevant = []
+    for notice in issues:
+        if isinstance(notice, dict) and not notice.get("occurrence_id"):
+            if notice.get("code") == "missing" and (not notice.get("field_id")
+                                                    or notice.get("field_id") == candidate["row_anchor"]):
+                # An omission elsewhere cannot negate a physically present cell.
+                continue
+            if (notice.get("code") == "field_uncertain"
+                    and notice.get("field_id") == candidate["field_id"] == candidate["row_anchor"]):
+                # A report-wide warning may explicitly quote one object that
+                # was already flagged on the corresponding candidate.
+                quoted = re.findall(r"""['"“‘]([^'"“”‘’]+)['"”’]""", notice.get("message") or "")
+                if (len(quoted) == 1 and quoted[0] not in candidate["source_text"]
+                        and any(x["field_id"] == candidate["field_id"]
+                                and x.get("source_page") == candidate["source_page"]
+                                and "field_uncertain" in x.get("issue_codes", [])
+                                and plain_value(x.get("raw_value")) == quoted[0]
+                                and quoted[0] in (x.get("source_text") or "") for x in candidates)):
+                    continue
+        relevant.append(notice)
+    return relevant
 
 
 def has_token(text, token):
@@ -173,7 +254,8 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
     by_evidence = defaultdict(list)
     for suggestion in candidates:
         by_evidence[evidence_key(suggestion)].append(suggestion)
-    counts = Counter(slot(x) for x in candidates if not is_null_value(x.get("proposed_value")))
+    counts = Counter(slot(x) for x in candidates if not is_null_value(x.get("proposed_value"))
+                     and not x.get("numbered_clue"))
     items = []
     for candidate in candidates:
         code = candidate["field_id"]
@@ -197,7 +279,8 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
             rows = current.get("values", {}).get(parent)
             original = rows[index].get(code) if isinstance(rows, list) and 0 <= index < len(rows) and isinstance(rows[index], dict) else None
         proposed = candidate.get("proposed_value")
-        value, error = validate_value(field, proposed) if field else (None, "mapping_ambiguous")
+        literal = candidate.get("transcript", proposed) if candidate.get("cell_verified") else proposed
+        value, error = validate_value(field, literal) if field else (None, "mapping_ambiguous")
         if is_null_value(proposed):
             error = "value_empty"
         elif candidate.get("outside_catalog"):
@@ -207,6 +290,10 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
                 "current_value": original, "final_value": value, "report_id": report if parent else "",
                 "source_report": report, "report_title": group.get("title"), "report_pages": group["pages"],
                 "occurrence_id": ref, "instance_id": (ref or report) if parent else "scalar", "disposition": "auto", "reasons": []}
+        if parent and item.get("mapped_by") == "source_row":
+            existing = rows[index] if isinstance(rows, list) and 0 <= index < len(rows) else None
+            item["required_cells"] = required_fields_missing(field.get("parent_definition") or {},
+                                                             existing if isinstance(existing, dict) else {})
         items.append(item)
         if error:
             item.update(disposition="reject", reasons=[error])
@@ -214,14 +301,22 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
         shared = field.get("policy", {}).get("shared_evidence")
         peers = by_evidence[evidence_key(candidate)]
         ambiguous = len(peers) > 1 and not all(
-            x is candidate or (ref and slot(x) == slot(candidate)) or separate_columns(candidate, x) or
+            x is candidate or ((ref or candidate.get("page_local")) and slot(x) == slot(candidate))
+            or separate_columns(candidate, x) or
+            (candidate.get("cell_verified") and not x.get("cell_verified")
+             and x.get("form_code") == candidate.get("form_code") and "column_uncertain" in x.get("issue_codes", [])) or
             (shared and fields.get(x["field_id"], {}).get("policy", {}).get("shared_evidence") == shared)
             for x in peers)
         if candidate.get("form_code") != field["form_code"] or ambiguous:
             hold(item, "mapping_ambiguous")
         if counts[slot(candidate)] > 1 and not ref:
-            hold(item, "multiple_objects")
-        if group.get("uncertain"):
+            # Distinct citations of the same literal scalar form a single fact.
+            duplicates = not parent and all(
+                x.get("page_local") and same_value(field, value, x.get("proposed_value"))
+                for x in candidates if slot(x) == slot(candidate))
+            if not duplicates:
+                hold(item, "multiple_objects")
+        if group.get("uncertain") and not candidate.get("page_local"):
             hold(item, "report_group_ambiguous")
         quote = (candidate.get("source_text") or "").strip()
         if invalid_target:
@@ -231,7 +326,13 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
         evidence = quote if pages is None else (
             locate_evidence(pages.get(page, ""), quote) if page in group["pages"] else None)
         if not evidence:
-            hold(item, "evidence_uncertain")
+            fragments = None
+            if pages and page in group["pages"] and not group.get("uncertain") and not item["reasons"]:
+                fragments = _text_fragments(pages.get(page, ""), quote, field, candidate)
+            if fragments:
+                item["ocr_fragments"] = fragments
+            else:
+                hold(item, "evidence_uncertain")
         elif evidence != quote:
             item["ocr_span"] = evidence
         if candidate.get("confidence", 0) < threshold:
@@ -240,7 +341,7 @@ def assess(fields, current, proposal, threshold, pages, group, positions, review
         if (candidate.get("action", "review") == "review"
                 and (not candidate_notes or any(issue_applies(n, code, ref) for n in candidate_notes))):
             hold(item, "semantic_uncertain")
-        for reason in candidate_notes + proposal.get("issues", []):
+        for reason in candidate_notes + _report_notices(candidate, proposal.get("issues", []), candidates):
             if issue_applies(reason, code, ref):
                 hold(item, reason["code"] if isinstance(reason, dict) else reason)
                 if isinstance(reason, dict):

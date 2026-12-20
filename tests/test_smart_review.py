@@ -223,3 +223,55 @@ def test_agreement_cannot_override_a_literal_value(runtime, coverage):
     p.run(task)
     b.save.assert_not_called()
     assert events(p,"smart_review.result")[0]["changes"] == {"age":"pending"}
+
+
+@pytest.mark.parametrize("initial", [(12, 8, 8), (12, 8)])
+@pytest.mark.parametrize("response", ["valid", "other_row", "wrong", "timeout"])
+def test_table_review_targets_only_one_cell(runtime, initial, response):
+    from test_row_mapping import make_template, suggestions
+    p, task, business, state, llm = enable(runtime)
+    business.crf_snapshot.return_value = make_template(("长度", "宽度", "厚度"), "abc")
+    first = {"candidates": suggestions("12 8 3", initial, "abc"), "issues": []}
+    line = "21 8 3" if response == "other_row" else "12 8 3"
+    second = {"candidates": suggestions(line, [8 if response == "wrong" else 3], "c"), "issues": []}
+    llm.side_effect = [first, LLMError("ai_request_timeout", "timeout") if response == "timeout" else second]
+    with patch("app.pipeline.OCRAdapter.extract", return_value={"text": "长度 宽度 厚度\n12 8 3\n21 8 3"}):
+        p.run(task)
+    phase, inputs = llm.call_args.args
+    assert phase == "dispute" and list(inputs["fields"]) == ["c"]
+    assert inputs["target_row"]["text"] == "12 8 3"
+    assert inputs["ocr"]["pages"][0]["text"] == "长度 宽度 厚度"
+    expected = {"a": 12, "b": 8}
+    if response == "valid":
+        expected["c"] = 3
+    assert state["values"] == {"f": [expected]}
+    p.run(task, "saved")
+    assert business.save.call_count == 1 and llm.call_count == 2
+
+
+def test_bad_review_evidence_is_local_to_the_field(runtime):
+    from test_row_mapping import make_template, suggestions
+    p, task, business, state, llm = enable(runtime)
+    business.crf_snapshot.return_value = make_template(("长度", "宽度", "厚度"), "abc")
+    first = {"candidates": suggestions("12 8 3", (12, 3, 8), "abc"), "issues": []}
+    second = {"candidates": suggestions("12 8 3", (8,), "b") + suggestions("bad", (3,), "c"), "issues": []}
+    llm.side_effect = [first, second]
+    with patch("app.pipeline.OCRAdapter.extract", return_value={"text": "长度 宽度 厚度\n12 8 3"}):
+        p.run(task)
+    assert state["values"] == {"f": [{"a": 12, "b": 8}]}
+    assert events(p, "smart_review.result")[0]["changes"] == {"b": "corrected", "c": "pending"}
+
+
+def test_single_numbered_clue_survives_partial_extraction(runtime):
+    p, task, business, state, llm = enable(runtime)
+    snap = snapshot(repeat=True)
+    business.crf_snapshot.return_value = snap
+    llm.side_effect = [proposal(), LLMError("ai_request_timeout", "timeout")]
+    with patch("app.pipeline.OCRAdapter.extract", return_value={"text": "Age: 56\n7\nSex\nFemale\nMale"}):
+        p.run(task)
+    phase, inputs = llm.call_args.args
+    assert phase == "dispute" and list(inputs["fields"]) == ["sex"]
+    assert inputs["review_reasons"] == {"sex": ["column_uncertain"]}
+    assert state["values"] == {"form": [{"age": 56}]}
+    p.run(task, "saved")
+    assert llm.call_count == 2 and business.save.call_count == 1

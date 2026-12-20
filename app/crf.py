@@ -359,6 +359,11 @@ def build_changes(fields: dict, final: list[dict], current: dict, occurrences: d
                     row[key] = existing[index].get(key, option) if index < len(existing) else option
             representative = representatives[occurrence_key]
             config = fields[representative["field_id"]]
+            if check_dependencies and representative.get("mapped_by") == "source_row":
+                merged = {**(existing[index] if index < len(existing) else {}), **row}
+                anchor = representative.get("row_anchor")
+                if required_fields_missing(definition, merged) or (anchor and is_null_value(merged.get(anchor))):
+                    raise FieldDependencyError(representative, "缺少必填字段或原文对象")
             if check_dependencies and config.get("match") == "explicit":
                 merged = {**(existing[index] if index < len(existing) else {}), **row}
                 keys = config["key_fields"]

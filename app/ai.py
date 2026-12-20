@@ -318,7 +318,7 @@ def suggestion_system_prompt(phase: str, inputs: dict) -> str:
     """Build the suggestion prompt without redundant scope text for a one-page report."""
     system = SYSTEM_PROMPT
     if phase == "dispute":
-        system += "\n这是独立争议复核。只检查给定字段和原页证据片段，结合字段定义、原值和检测到的疑点逐项判断。不同报告的候选分别引用原页，不合并事件。不得按最新、最高分或顺序自行制定选择规则。缺证据或缺规则时返回 issues 并留空。"
+        system += "\n这是独立争议复核。若有 target_row，只核对该页指定行的所列字段，按表头核实列角色，引用完整数据行，邻行仅供定位，编号后的相邻文本不能直接作为取值。只检查给定字段和原页证据片段，结合字段定义、原值和检测到的疑点逐项判断。不同报告的候选分别引用原页，不合并事件。不得按最新、最高分或顺序自行制定选择规则。缺证据或缺规则时返回 issues 并留空。"
     if "report" in inputs:
         report = inputs["report"]
         pages = report.get("pages", []) if isinstance(report, dict) else []
