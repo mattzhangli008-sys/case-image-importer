@@ -256,7 +256,27 @@ class LLMClient:
             raise LLMError("ai_request_timeout", f"{phase} LLM 请求超时 ({type(exc).__name__}，读取等待上限 {timeout:g} 秒)，未执行病例字段写入；可调大 LLM 超时后重新评估") from exc
         except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError) as exc:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
-            raise LLMError("ai_request_failed", f"{phase} LLM 请求失败 ({status})") from exc
+            detail = ""
+            if isinstance(exc, httpx.HTTPStatusError):
+                # Preserve a short provider-side explanation for operational
+                # diagnosis. Never include the response wholesale because
+                # proxies may echo request content or credentials.
+                try:
+                    payload = exc.response.json()
+                    error = payload.get("error", payload) if isinstance(payload, dict) else {}
+                    if isinstance(error, dict):
+                        parts = [error.get(key) for key in ("code", "type", "message")]
+                        detail = "; ".join(str(part).replace("\n", " ")[:240] for part in parts if part)
+                    elif isinstance(error, str):
+                        detail = error.replace("\n", " ")[:240]
+                except (ValueError, TypeError):
+                    pass
+                if self.s.llm_api_key:
+                    detail = detail.replace(self.s.llm_api_key, "[redacted]")
+                detail = re.sub(r"(?i)Bearer\s+\S+", "Bearer [redacted]", detail)
+                detail = detail[:480]
+            suffix = f"：{detail}" if detail else ""
+            raise LLMError("ai_request_failed", f"{phase} LLM 请求失败 ({status}){suffix}") from exc
 
     def propose(self, phase: str, inputs: dict) -> dict:
         if phase == "group_reports":

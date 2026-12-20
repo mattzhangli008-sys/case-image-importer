@@ -52,6 +52,21 @@ def test_timeout_is_distinct_from_http_failure_and_honors_configuration(timeout)
     assert error.value.code == "ai_request_failed"
 
 
+def test_http_error_keeps_provider_reason_without_echoing_response_body():
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://llm/v1/chat/completions"),
+        json={"error": {"code": "unsupported_parameter", "message": "bad model option"},
+              "debug_prompt": "private patient data"},
+    )
+    with patch("app.ai.httpx.post", return_value=response):
+        with pytest.raises(LLMError) as error:
+            LLMClient(Settings(llm_model="test")).propose("dispute", {})
+    assert "unsupported_parameter" in str(error.value)
+    assert "bad model option" in str(error.value)
+    assert "private patient data" not in str(error.value)
+
+
 def test_extended_timeout_api_persists_and_rejects_out_of_range(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
     from app import main
