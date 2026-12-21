@@ -43,6 +43,8 @@ class Settings:
     llm_timeout_sec: int = 600
     llm_context_length: int = 262144
     llm_enable_thinking: bool = False
+    execution_mode: str = "write"
+    ocr_provider: str = "legacy"
     attachment_endpoint: str = ""
     auth_token: str = ""
     auth_uid: str = ""
@@ -77,6 +79,8 @@ class Settings:
             llm_timeout_sec=int(os.getenv("IMPORT_LLM_TIMEOUT_SEC", cls.llm_timeout_sec)),
             llm_context_length=int(os.getenv("IMPORT_LLM_CONTEXT_LENGTH", cls.llm_context_length)),
             llm_enable_thinking=_bool(os.getenv("IMPORT_LLM_ENABLE_THINKING"), cls.llm_enable_thinking),
+            execution_mode=os.getenv("IMPORT_EXECUTION_MODE", cls.execution_mode),
+            ocr_provider=os.getenv("IMPORT_OCR_PROVIDER", cls.ocr_provider),
             attachment_endpoint=os.getenv("ATTACHMENT_ENDPOINT", cls.attachment_endpoint),
             auth_token=os.getenv("IMPORT_AUTH_TOKEN", cls.auth_token),
             auth_uid=os.getenv("IMPORT_AUTH_UID", cls.auth_uid),
@@ -128,6 +132,10 @@ class Settings:
             elif key in {"fill_empty_only", "replace_existing", "move_after_success", "llm_enable_thinking"}:
                 value = _bool(value, False)
             setattr(self, key, value)
+        if self.execution_mode not in {"analyze", "write"}:
+            raise ValueError("execution_mode 只能是 analyze 或 write")
+        if self.ocr_provider not in {"legacy", "qwen4_multimodal"}:
+            raise ValueError("ocr_provider 只能是 legacy 或 qwen4_multimodal")
         if self.llm_provider not in {"local", "cloud"}:
             raise ValueError("llm_provider 只能是 local 或 cloud")
         self.llm_base_url = self.llm_base_url.strip().rstrip("/")

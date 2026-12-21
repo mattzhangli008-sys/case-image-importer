@@ -995,6 +995,20 @@ class OCRAdapter:
 
     def extract(self, path: Path):
         started = time.perf_counter()
+        if getattr(self.s, "ocr_provider", "legacy") == "qwen4_multimodal":
+            from .ai import LLMClient, LLMError
+            try:
+                result = LLMClient(self.s).complete_json(
+                    system="忠实转录图片可见内容，保留换行，不猜测模糊文字。只返回 JSON 对象，包含 text 字符串。",
+                    user={"task":"ocr_transcribe", "image_id":path.name},
+                    phase="ocr_transcribe", image_path=path)
+                text = result.get("text")
+                if not isinstance(text, str):
+                    raise AdapterError("ocr_output_invalid", "Qwen4 OCR 未返回文本字段")
+                return {"model":self.s.llm_model, "text":text, "pages":[{"page":1,"text":text}],
+                        "elapsed_ms":int((time.perf_counter()-started)*1000)}
+            except (LLMError, OSError) as exc:
+                raise AdapterError(getattr(exc,"code","ocr_failed"), "Qwen4 OCR 请求失败") from exc
         if self.s.ocr_api_url:
             try:
                 with path.open("rb") as stream:

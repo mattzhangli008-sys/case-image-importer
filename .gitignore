@@ -22,3 +22,4 @@ __pycache__/
 !/docs/import-audit-20261215/phase1/comparison.csv
 !/docs/import-audit-20261215/phase1/config.json
 
+.venv-test/

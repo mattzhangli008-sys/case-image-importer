@@ -22,6 +22,7 @@ from .adapters import AdapterError, BusinessAdapter, ensure_disease_directories,
 from .config import Settings
 from .crf import normalize_fields
 from .db import Repository, now
+from .import_log import render_import_log
 from .page_images import numbered_page_group
 from .scanner import Scanner
 
@@ -126,12 +127,21 @@ def task_view(row: dict) -> dict:
     return row
 
 
-def fetch_task(task_id: int):
+def fetch_task(task_id: int, *, for_log: bool = False):
     with repo.connection() as c:
+        if for_log:
+            # Read every section from one SQLite snapshot while a task is running.
+            c.execute("BEGIN")
         task = c.execute("SELECT t.*,f.path,f.disease_dir,f.patient_no,f.name,f.sha256,f.mime,f.archived_path FROM tasks t JOIN files f ON f.id=t.file_id WHERE t.id=?", (task_id,)).fetchone()
         if not task:
             return None
         result = task_view(task)
+        if for_log:
+            result["exported_at"] = now()
+            result["events"] = [dict(row) for row in c.execute(
+                "SELECT id,created_at,kind,payload_json FROM events WHERE task_id=? ORDER BY id",
+                (task_id,),
+            )]
         result["ocr"] = None
         ocr_row = c.execute("SELECT * FROM ocr_results WHERE task_id=?", (task_id,)).fetchone()
         if ocr_row:
@@ -140,7 +150,14 @@ def fetch_task(task_id: int):
         result["issues"] = [{**dict(x), "payload": json.loads(x["payload_json"]), "resolution": json.loads(x["resolution_json"] or "null")} for x in c.execute("SELECT * FROM review_issues WHERE task_id=? ORDER BY id DESC", (task_id,))]
         result["ai_runs"] = [{**dict(x), "input": json.loads(x["input_json"]), "output": json.loads(x["output_json"] or "null")} for x in c.execute("SELECT * FROM ai_runs WHERE task_id=? ORDER BY id", (task_id,))]
         result["images"] = [{**dict(x), "metadata": json.loads(x["metadata_json"]), "form_codes": json.loads(x["form_codes_json"])} for x in c.execute("SELECT * FROM task_images WHERE task_id=? ORDER BY page", (task_id,))]
-        result["write_batches"] = [{"id": x["id"], "status": x["status"], "candidate_count": len(json.loads(x["candidates_json"])), "created_at": x["created_at"], "updated_at": x["updated_at"]} for x in c.execute("SELECT id,status,candidates_json,created_at,updated_at FROM write_batches WHERE task_id=? ORDER BY id", (task_id,))]
+        result["write_batches"] = []
+        columns = "*" if for_log else "id,status,candidates_json,created_at,updated_at"
+        for row in c.execute(f"SELECT {columns} FROM write_batches WHERE task_id=? ORDER BY id", (task_id,)):
+            batch = dict(row)
+            batch["candidate_count"] = len(json.loads(batch["candidates_json"] or "[]"))
+            if not for_log:
+                del batch["candidates_json"]
+            result["write_batches"].append(batch)
         snapshot = c.execute("SELECT payload_json FROM schema_snapshot_reads WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
         result["schema_snapshot"] = json.loads(snapshot["payload_json"]) if snapshot else None
         if snapshot:
@@ -695,6 +712,8 @@ class ConfigPayload(BaseModel):
     llm_dispute_rounds: int | None = Field(default=None, ge=1, le=3)
     llm_timeout_sec: int | None = Field(default=None, ge=5, le=3600)
     llm_context_length: int | None = Field(default=None, ge=4096, le=1048576)
+    execution_mode: str | None = None
+    ocr_provider: str | None = None
     llm_enable_thinking: bool | None = None
     attachment_endpoint: str | None = None
     auth_uid: str | None = None
@@ -852,6 +871,23 @@ def get_task(task_id: int):
     value = fetch_task(task_id)
     if not value: raise HTTPException(404, "任务不存在")
     return value
+
+
+@app.get("/api/tasks/{task_id}/log.txt")
+def export_task_log(task_id: int):
+    task = fetch_task(task_id, for_log=True)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    stamp = datetime.fromisoformat(task["exported_at"]).strftime("%Y%m%d-%H%M%S-%f")[:-3] + "Z"
+    return StreamingResponse(
+        render_import_log(task),
+        media_type="text/plain",
+        headers={
+            "Content-Disposition": f'attachment; filename="import-{task_id}-{stamp}.txt"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.get("/api/tasks/{task_id}/file")

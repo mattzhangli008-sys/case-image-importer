@@ -14,6 +14,21 @@ from .token_budget import estimate_text_tokens
 
 
 MAX_OUTPUT_TOKENS = 131072
+STAGE_PROFILES = {
+    "ocr_transcribe": (False, 0.0, 0, 16384, 300),
+    "ocr_layout_retry": (True, 0.0, 4096, 8192, 300),
+    "page_form_matching": (True, 0.1, 2048, 2048, 300),
+    "temporal_matching": (True, 0.1, 8192, 2048, 600),
+    "examination_grouping": (True, 0.1, 4096, 4096, 300),
+    "route_fields": (False, 0.0, 0, 4096, 300),
+    "extract_fields": (True, 0.1, 4096, 16384, 600),
+    "cross_form_review": (True, 0.1, 8192, 2048, 600),
+    "schema_repair": (False, 0.0, 0, 4096, 300),
+}
+def stage_profile(phase):
+    enabled, temperature, budget, final, timeout = STAGE_PROFILES.get(phase, (False, 0.0, 0, 4096, 300))
+    return dict(enable_thinking=enabled, temperature=temperature, thinking_budget_tokens=budget,
+                final_output_tokens=final, timeout_seconds=timeout)
 CONTEXT_SAFETY_TOKENS = 4096
 
 
@@ -143,7 +158,7 @@ class LLMClient:
     def configured(self) -> bool:
         return bool(self.s.llm_base_url and self.s.llm_model)
 
-    def complete_json(self, *, system: str, user: dict, phase: str) -> dict:
+    def complete_json(self, *, system: str, user: dict, phase: str, image_path=None) -> dict:
         if not self.configured:
             raise LLMError("ai_not_configured", "请配置 LLM Base URL 和模型名称")
         if self.s.llm_provider == "cloud" and not self.s.llm_api_key:
@@ -153,6 +168,8 @@ class LLMClient:
             headers["Authorization"] = f"Bearer {self.s.llm_api_key}"
         if isinstance(user.get("ocr"), dict):
             user = {**user, "ocr": compact_ocr(user["ocr"])}
+        profile = stage_profile("extract_fields" if phase == "suggest" else phase)
+        thinking = profile["enable_thinking"]
         base_url = urlsplit(self.s.llm_base_url)
         lm_studio = self.s.llm_provider == "local" and base_url.port == 1234
         response_format = {"type": "json_object"}
@@ -169,7 +186,7 @@ class LLMClient:
             }
         body = {
             "model": self.s.llm_model,
-            "temperature": 0,
+            "temperature": profile["temperature"],
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
@@ -178,7 +195,7 @@ class LLMClient:
             # json_object mode. It accepts text or json_schema; the prompts
             # already require JSON and _json_object validates it below.
             "response_format": response_format,
-            "max_tokens": output_token_budget(self.s.llm_context_length),
+            "max_tokens": min(output_token_budget(self.s.llm_context_length), profile["thinking_budget_tokens"] + profile["final_output_tokens"] if thinking else profile["final_output_tokens"]),
         }
         if self.s.llm_provider == "local":
             # Ollama honors these OpenAI-compatible options. Request only the
@@ -193,21 +210,33 @@ class LLMClient:
                 requested_context = min(context, max(4096, estimated_input + output + CONTEXT_SAFETY_TOKENS))
                 requested_context = min(context, ((requested_context + 1023) // 1024) * 1024)
                 body["options"] = {"num_ctx": requested_context, "num_predict": output}
-                body["think"] = bool(self.s.llm_enable_thinking)
+                body["think"] = profile["enable_thinking"]
             elif local_url.port == 1234:
                 # LM Studio exposes an OpenAI-compatible endpoint. Its
                 # reasoning models accept both the standard reasoning effort
                 # switch and the chat-template override used by Qwen models.
-                body["reasoning_effort"] = "high" if self.s.llm_enable_thinking else "none"
-                body["chat_template_kwargs"] = {"enable_thinking": bool(self.s.llm_enable_thinking)}
+                body["chat_template_kwargs"] = {"enable_thinking": profile["enable_thinking"]}
         else:
             host = (urlsplit(self.s.llm_base_url).hostname or "").lower()
             if host.endswith("dashscope.aliyuncs.com") or host.endswith("maas.aliyuncs.com"):
-                body["enable_thinking"] = bool(self.s.llm_enable_thinking)
+                body["enable_thinking"] = profile["enable_thinking"]
+                if profile["enable_thinking"]:
+                    body["thinking_budget"] = profile["thinking_budget_tokens"]
             elif host == "api.deepseek.com":
                 body["thinking"] = {"type": "enabled" if self.s.llm_enable_thinking else "disabled"}
+        if image_path is not None:
+            import base64, mimetypes
+            from pathlib import Path
+            path = Path(image_path)
+            mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            body["messages"][1]["content"] = [
+                {"type":"text", "text":body["messages"][1]["content"]},
+                {"type":"image_url", "image_url":{"url":f"data:{mime};base64,{encoded}", "detail":"high"}},
+            ]
         try:
-            response = httpx.post(self.s.llm_base_url.rstrip("/") + "/chat/completions", json=body, headers=headers, timeout=httpx.Timeout(self.s.llm_timeout_sec, connect=15))
+            timeout = profile["timeout_seconds"]
+            response = httpx.post(self.s.llm_base_url.rstrip("/") + "/chat/completions", json=body, headers=headers, timeout=httpx.Timeout(timeout, connect=min(15, timeout)))
             response.raise_for_status()
             payload = response.json()
             if isinstance(payload, dict) and payload.get("error"):

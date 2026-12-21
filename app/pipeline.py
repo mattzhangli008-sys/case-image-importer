@@ -607,6 +607,8 @@ class Pipeline:
                 c.execute("UPDATE field_candidates SET decision='verified',actual_value_json=? WHERE id=?", (canonical_json(got), row["id"]))
 
     def save_verified(self, task_id, project, snapshot, current, final, operator="auto"):
+        if getattr(self.s, "execution_mode", "write") != "write" and operator == "auto":
+            raise AdapterError("analyze_mode_write_blocked", "analyze 模式禁止调用病例写入接口")
         task = self.task(task_id)
         lock = _CASE_WRITE_LOCKS[hash((task.get("disease_id"), task["case_id"] or task_id)) % len(_CASE_WRITE_LOCKS)]
         with lock:
@@ -954,6 +956,7 @@ class Pipeline:
     def run(self, task_id, mode="full"):
         task = self.task(task_id)
         try:
+            analyze_only = getattr(self.s, "execution_mode", "write") == "analyze"
             if mode == "ocr":
                 self.retry_ocr(task_id, task)
                 return
@@ -967,18 +970,22 @@ class Pipeline:
             project = self.business.match_disease(task["disease_dir"])
             if not project or not project.get("code"):
                 raise AdapterError("patient_lookup_ambiguous", "专病库未精确匹配")
-            patient = self.business.patient(str(project["code"]), task["patient_no"], project)
-            if patient is None:
+            patient = None if analyze_only else self.business.patient(str(project["code"]), task["patient_no"], project)
+            if patient is None and not analyze_only:
                 patient = self.business.create_patient(task["patient_no"], project)
                 self.repo.save_event("case.created", {"case_id": patient.get("id") or patient.get("case_id")}, task_id)
-            case_id = patient.get("case_id") or patient.get("id")
+            case_id = f"analysis:{task_id}" if analyze_only else patient.get("case_id") or patient.get("id")
             if not case_id:
                 raise AdapterError("patient_lookup_ambiguous", "病例未返回 ID")
-            self.update(task_id, "case_snapshot", "case_snapshot", case_id=str(case_id), patient_id=str(case_id), disease_id=str(project["code"]))
-            current = self.business.current_case(str(case_id), project, strict=True)
-            with self.repo.connection() as c:
-                c.execute("INSERT INTO case_snapshots(task_id,case_id,version_at_read,values_json,forms_json,read_at) VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO NOTHING", (task_id, str(case_id), str(current.get("version") or ""), canonical_json(current.get("values", {})), canonical_json(current.get("forms", [])), now()))
-                c.execute("UPDATE tasks SET case_snapshot_at=(SELECT read_at FROM case_snapshots WHERE task_id=?) WHERE id=?", (task_id, task_id))
+            if analyze_only:
+                current = {"case_id": str(case_id), "values": {}, "forms": [], "version": None, "case_status": "1"}
+                self.repo.save_event("analysis.snapshot", {"case_present": False, "values":"empty_local_snapshot"}, task_id)
+            else:
+                self.update(task_id, "case_snapshot", "case_snapshot", case_id=str(case_id), patient_id=str(case_id), disease_id=str(project["code"]))
+                current = self.business.current_case(str(case_id), project, strict=True)
+                with self.repo.connection() as c:
+                    c.execute("INSERT INTO case_snapshots(task_id,case_id,version_at_read,values_json,forms_json,read_at) VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO NOTHING", (task_id, str(case_id), str(current.get("version") or ""), canonical_json(current.get("values", {})), canonical_json(current.get("forms", [])), now()))
+                    c.execute("UPDATE tasks SET case_snapshot_at=(SELECT read_at FROM case_snapshots WHERE task_id=?) WHERE id=?", (task_id, task_id))
             self.stage(task_id, "schema_loading")
             pages, images = [], []
             if mode == "matching":
@@ -993,16 +1000,20 @@ class Pipeline:
             else:
                 # Upload page objects even when metadata is unusable. Linking
                 # waits until matching confirms each page's owning form.
-                self.stage(task_id, "image_uploading", image_status="uploading")
+                if not analyze_only:
+                    self.stage(task_id, "image_uploading", image_status="uploading")
                 with self.render(Path(task["path"])) as rendered:
                     for path, page in rendered:
                         with self.repo.connection() as c:
                             cached = c.execute("SELECT * FROM task_images WHERE task_id=? AND page=?", (task_id, page)).fetchone()
                         try:
-                            metadata = json.loads(cached["metadata_json"]) if cached else self.business.attach_metadata(str(case_id), path, project, forms=[])
-                            with self.repo.connection() as c:
-                                c.execute("INSERT INTO task_images(task_id,page,metadata_json,status) VALUES(?,?,?,'stored') ON CONFLICT(task_id,page) DO NOTHING", (task_id, page, canonical_json(metadata)))
-                            images.append({"page": page, "metadata": metadata, "linked": json.loads(cached["form_codes_json"]) if cached else []})
+                            if analyze_only:
+                                metadata = {}
+                            else:
+                                metadata = json.loads(cached["metadata_json"]) if cached else self.business.attach_metadata(str(case_id), path, project, forms=[])
+                                with self.repo.connection() as c:
+                                    c.execute("INSERT INTO task_images(task_id,page,metadata_json,status) VALUES(?,?,?,'stored') ON CONFLICT(task_id,page) DO NOTHING", (task_id, page, canonical_json(metadata)))
+                                images.append({"page": page, "metadata": metadata, "linked": json.loads(cached["form_codes_json"]) if cached else []})
                         except AdapterError as exc:
                             self.issue(task_id, "attachment_failed", {"page": page, "message": str(exc)}, severity="error")
                         self.stage(task_id, "ocr_running")
@@ -1059,7 +1070,7 @@ class Pipeline:
                     c.execute("INSERT INTO field_candidates(task_id,field_id,field_label,raw_value,normalized_value,confidence,source_page,source_text,form_code,proposal_json,final_value_json,decision,report_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,'validated',?) ON CONFLICT(task_id,field_id,report_id) DO UPDATE SET field_label=excluded.field_label,raw_value=excluded.raw_value,normalized_value=excluded.normalized_value,confidence=excluded.confidence,source_page=excluded.source_page,source_text=excluded.source_text,form_code=excluded.form_code,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,decision=excluded.decision", (task_id, item["field_id"], item["field_label"], canonical_json(item.get("raw_value")), canonical_json(item["final_value"]), item["confidence"], item.get("source_page"), item.get("source_text"), item["form_code"], canonical_json(item), canonical_json(item["final_value"]), item.get("report_id") or ""))
             # Only confirmed candidates justify form links; never use project code.
             linked_pages = {}
-            for image in images:
+            for image in ([] if analyze_only else images):
                 wanted = {x["form_code"] for x in final if image["page"] in x.get("report_pages", [x.get("source_page")])}
                 forms = [{"code": code, "name": next((" / ".join(x["form_path"][:-1]) for x in catalog.values() if x["form_code"] == code), code)} for code in sorted(wanted - set(image["linked"]))]
                 try:
@@ -1071,8 +1082,12 @@ class Pipeline:
                 except AdapterError as exc:
                     self.issue(task_id, "attachment_failed", {"page": image["page"], "message": str(exc)})
             self.update(task_id, "validating", "validating", image_status="linked" if images and all(linked_pages.get(x["page"]) for x in images) else "pending")
-            changes = self.save_verified(task_id, project, snapshot, current, final) if final else []
-            self.finish(task_id, bool(changes))
+            if analyze_only:
+                self.repo.save_event("analysis.completed", {"candidate_count": len(final), "business_write_calls": 0}, task_id)
+                self.update(task_id, "analysis_completed", "analysis_completed", write_status="not_run", verify_status="not_applicable", imported_field_count=0)
+            else:
+                changes = self.save_verified(task_id, project, snapshot, current, final) if final else []
+                self.finish(task_id, bool(changes))
         except (AdapterError, LLMError, ValueError) as exc:
             code = getattr(exc, "code", "schema_invalid")
             self.issue(task_id, code, {"message": str(exc)}, severity="error")

@@ -85,8 +85,11 @@ def decide(snapshot: dict, current: dict, first: dict, reviewed: dict | None = N
             issue("mapping_ambiguous", message="存在表单映射提示，按明确字段 ID 录入")
         if item.get("issue_codes") or first.get("issues") or item.get("action") == "review" or item.get("confidence", 0) < threshold:
             issue("semantic_uncertain", message="建议仍有不确定性，已尽可能录入，请复核", adopted_value=value)
-        if original not in (None, "", [], {}) and not field.get("repeat_group") and not same_value(field, value, original):
-            issue("default_overwrite", original=original, adopted_value=value, resolved_by_rule=True)
+        old_empty = original is None or original == "" or original == [] or original == {}
+        if not old_empty and not field.get("repeat_group") and not same_value(field, value, original):
+            issue("existing_nonempty_protected", original=original, proposed_value=value,
+                  write_blocked=True, message="已有非空值受到保护，自动流程不会覆盖")
+            continue
         chosen = {**item, "current_value": original, "final_value": value, "field_label": field["label"], "repeat_group": field.get("repeat_group")}
         if field_id in final:
             issue("mapping_ambiguous", message="同一报告包含多个字段候选，采用置信度最高的合法值")

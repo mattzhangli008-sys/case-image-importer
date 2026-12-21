@@ -73,7 +73,7 @@ openTask = async function(id) {
   }
   const task = current;
   const fields = task.field_definitions || [];
-  panel.innerHTML = `<div id="reportProgress" class="drawer-status" role="status" aria-live="polite"></div><div class="drawer-status">CRF ${esc(task.schema_version || '--')}<br><small style="overflow-wrap:anywhere">${esc(task.schema_hash || '')}</small><p>图片：${esc(task.image_status || '--')} / AI：${esc(task.ai_status || '--')} / 保存：${esc(task.write_status || '--')} / 回读：${esc(task.verify_status || '--')}</p></div>
+  panel.innerHTML = `<div class="toolbar" style="margin-bottom:12px"><a class="button" style="text-decoration:none;font-size:14px" href="/api/tasks/${id}/log.txt" download>log导出</a><span class="hint" style="margin:0">导出当前任务截至此刻的完整日志（TXT），含患者信息，请妥善保管。</span></div><div id="reportProgress" class="drawer-status" role="status" aria-live="polite"></div><div class="drawer-status">CRF ${esc(task.schema_version || '--')}<br><small style="overflow-wrap:anywhere">${esc(task.schema_hash || '')}</small><p>图片：${esc(task.image_status || '--')} / AI：${esc(task.ai_status || '--')} / 保存：${esc(task.write_status || '--')} / 回读：${esc(task.verify_status || '--')}</p></div>
     <p><a href="/api/tasks/${id}/file" target="_blank" rel="noopener">查看原图 / PDF</a></p>
     <details><summary>图片证据与表单关联（${(task.images||[]).length} 页）</summary>${(task.images||[]).map(x=>`<p>第 ${x.page} 页 · ${esc(x.status)} · ${esc(x.metadata.file_key)}<br>表单：${esc(x.form_codes.join(', ')||'对象已保存，表单关联待确认')}</p>`).join('')}</details>
     <details><summary>写入批次记录</summary><div id="writeBatchHistory"></div></details>
