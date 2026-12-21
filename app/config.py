@@ -42,13 +42,7 @@ class Settings:
     llm_dispute_rounds: int = 1
     llm_timeout_sec: int = 600
     llm_context_length: int = 262144
-    llm_enable_thinking: bool = False  # legacy API
-    llm_thinking_mode: str = "off"
-    llm_review_budget_min: int = 15
-    llm_review_effort: str = "high"
-    llm_review_conflicts: bool = True
-    llm_review_objects: bool = True
-    llm_review_coverage: bool = True
+    llm_enable_thinking: bool = False
     attachment_endpoint: str = ""
     auth_token: str = ""
     auth_uid: str = ""
@@ -60,12 +54,6 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        # New installations opt into adaptive review. Explicit legacy switches
-        # and older saved settings keep their previous behavior on upgrade.
-        mode = os.getenv("IMPORT_LLM_THINKING_MODE")
-        if mode is None:
-            legacy = os.getenv("IMPORT_LLM_ENABLE_THINKING")
-            mode = "smart" if legacy is None else ("deep" if _bool(legacy, False) else "off")
         return cls(
             root_path=os.getenv("IMPORT_ROOT", cls.root_path),
             db_path=os.getenv("IMPORT_DB", cls.db_path),
@@ -88,10 +76,7 @@ class Settings:
             llm_dispute_rounds=int(os.getenv("IMPORT_LLM_DISPUTE_ROUNDS", cls.llm_dispute_rounds)),
             llm_timeout_sec=int(os.getenv("IMPORT_LLM_TIMEOUT_SEC", cls.llm_timeout_sec)),
             llm_context_length=int(os.getenv("IMPORT_LLM_CONTEXT_LENGTH", cls.llm_context_length)),
-            llm_thinking_mode=mode,
-            llm_enable_thinking=mode == "deep",
-            llm_review_budget_min=int(os.getenv("IMPORT_LLM_REVIEW_BUDGET_MIN", cls.llm_review_budget_min)),
-            llm_review_effort=os.getenv("IMPORT_LLM_REVIEW_EFFORT", cls.llm_review_effort),
+            llm_enable_thinking=_bool(os.getenv("IMPORT_LLM_ENABLE_THINKING"), cls.llm_enable_thinking),
             attachment_endpoint=os.getenv("ATTACHMENT_ENDPOINT", cls.attachment_endpoint),
             auth_token=os.getenv("IMPORT_AUTH_TOKEN", cls.auth_token),
             auth_uid=os.getenv("IMPORT_AUTH_UID", cls.auth_uid),
@@ -129,14 +114,10 @@ class Settings:
 
     def _apply(self, payload: dict) -> None:
         allowed = set(asdict(self)) | {"auth_password", "auth_uid", "auth_login_path", "auth_public_key_path", "auth_verify_code"}
-        if "llm_thinking_mode" in payload:
-            payload = {**payload, "llm_enable_thinking": payload["llm_thinking_mode"] == "deep"}
-        elif "llm_enable_thinking" in payload:
-            payload = {**payload, "llm_thinking_mode": "deep" if _bool(payload["llm_enable_thinking"], False) else "off"}
         for key, value in payload.items():
             if key not in allowed:
                 continue
-            if key in {"llm_review_budget_min", "llm_dispute_rounds", "llm_timeout_sec", "llm_context_length"}:
+            if key in {"llm_dispute_rounds", "llm_timeout_sec", "llm_context_length"}:
                 value = int(value)
             elif key in {"scan_interval_sec", "stability_seconds", "concurrency"}:
                 value = max(0 if key == "stability_seconds" else 1, int(value))
@@ -144,14 +125,9 @@ class Settings:
                     value = min(5, value)
             elif key == "confidence_threshold":
                 value = min(1.0, max(0.0, float(value)))
-            elif key in {"fill_empty_only", "replace_existing", "move_after_success", "llm_enable_thinking",
-                         "llm_review_conflicts", "llm_review_objects", "llm_review_coverage"}:
+            elif key in {"fill_empty_only", "replace_existing", "move_after_success", "llm_enable_thinking"}:
                 value = _bool(value, False)
             setattr(self, key, value)
-        if self.llm_thinking_mode not in {"off", "smart", "deep"}:
-            raise ValueError("思考策略只能是 off、smart 或 deep")
-        if self.llm_review_effort not in {"low", "high"} or not 0 <= self.llm_review_budget_min <= 1440:
-            raise ValueError("复核强度只能是 low 或 high，预算范围 0–1440 分钟")
         if self.llm_provider not in {"local", "cloud"}:
             raise ValueError("llm_provider 只能是 local 或 cloud")
         self.llm_base_url = self.llm_base_url.strip().rstrip("/")

@@ -40,17 +40,9 @@ class Repository:
             CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL UNIQUE REFERENCES files(id), status TEXT NOT NULL, stage TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, disease_id TEXT, patient_id TEXT, case_id TEXT, idempotency_key TEXT NOT NULL UNIQUE, error_code TEXT, error_message TEXT, document_type TEXT, confidence REAL, schema_version TEXT, attachment_id TEXT, attachment_url TEXT, attachment_file_name TEXT, attachment_file_type TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ocr_results (task_id INTEGER PRIMARY KEY REFERENCES tasks(id), model TEXT, text TEXT, pages_json TEXT, elapsed_ms INTEGER, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS field_candidates (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), field_id TEXT NOT NULL, field_label TEXT, raw_value TEXT, normalized_value TEXT, confidence REAL, source_page INTEGER, source_text TEXT, decision TEXT NOT NULL DEFAULT 'pending', UNIQUE(task_id, field_id));
-            CREATE TABLE IF NOT EXISTS candidate_assessments (
-                id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
-                round_no INTEGER NOT NULL, schema_version TEXT NOT NULL, schema_hash TEXT NOT NULL,
-                disposition TEXT NOT NULL, candidate_json TEXT NOT NULL, created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_candidate_round ON candidate_assessments(task_id,round_no);
             CREATE TABLE IF NOT EXISTS audits (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), operator_id TEXT, action TEXT NOT NULL, old_value_json TEXT, new_value_json TEXT, request_id TEXT, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY, disease_name TEXT NOT NULL, disease_id TEXT, version TEXT NOT NULL, schema_json TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(disease_name, version));
             CREATE TABLE IF NOT EXISTS mappings (id INTEGER PRIMARY KEY, disease_name TEXT NOT NULL, source_key TEXT NOT NULL, field_id TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(disease_name, source_key));
-            CREATE TABLE IF NOT EXISTS saved_proposals (task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
-                input_hash TEXT NOT NULL, proposals_json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS replay_samples (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, replayed_at TEXT);
             CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, task_id INTEGER, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS schema_snapshots (id INTEGER PRIMARY KEY, disease_code TEXT NOT NULL, version_number TEXT NOT NULL, form_id TEXT, schema_hash TEXT NOT NULL, template_hash TEXT NOT NULL, dict_hash TEXT NOT NULL, snapshot_hash TEXT NOT NULL, payload_json TEXT NOT NULL, fetched_at TEXT NOT NULL, UNIQUE(disease_code,snapshot_hash));
@@ -110,16 +102,14 @@ class Repository:
                     except (TypeError, ValueError, AttributeError):
                         report_id = ""
                     c.execute("UPDATE field_candidates SET report_id=? WHERE id=?", (report_id, row["id"]))
-            if "occurrence_id" not in candidate_columns:
-                c.execute("ALTER TABLE field_candidates ADD COLUMN occurrence_id TEXT NOT NULL DEFAULT ''")
             table_sql = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='field_candidates'").fetchone()[0]
-            updated_sql = re.sub(r"UNIQUE\s*\(\s*task_id\s*,\s*field_id\s*(?:,\s*report_id\s*)?\)", "UNIQUE(task_id, field_id, report_id, occurrence_id)", table_sql, flags=re.I)
+            updated_sql = re.sub(r"UNIQUE\s*\(\s*task_id\s*,\s*field_id\s*\)", "UNIQUE(task_id, field_id, report_id)", table_sql, flags=re.I)
             if updated_sql != table_sql:
-                updated_sql = updated_sql.replace("field_candidates", "field_candidates_by_instance", 1)
+                updated_sql = updated_sql.replace("field_candidates", "field_candidates_by_report", 1)
                 c.execute(updated_sql)
-                c.execute("INSERT INTO field_candidates_by_instance SELECT * FROM field_candidates")
+                c.execute("INSERT INTO field_candidates_by_report SELECT * FROM field_candidates")
                 c.execute("DROP TABLE field_candidates")
-                c.execute("ALTER TABLE field_candidates_by_instance RENAME TO field_candidates")
+                c.execute("ALTER TABLE field_candidates_by_report RENAME TO field_candidates")
             write_columns = {row[1] for row in c.execute("PRAGMA table_info(write_batches)")}
             if "candidates_json" not in write_columns:
                 c.execute("ALTER TABLE write_batches ADD COLUMN candidates_json TEXT NOT NULL DEFAULT '[]'")

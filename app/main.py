@@ -22,7 +22,6 @@ from .adapters import AdapterError, BusinessAdapter, ensure_disease_directories,
 from .config import Settings
 from .crf import normalize_fields
 from .db import Repository, now
-from .import_log import render_import_log
 from .page_images import numbered_page_group
 from .scanner import Scanner
 
@@ -40,9 +39,6 @@ settings.apply({key: os.environ[env] for key, env in {
     "llm_dispute_rounds": "IMPORT_LLM_DISPUTE_ROUNDS", "llm_timeout_sec": "IMPORT_LLM_TIMEOUT_SEC",
     "llm_context_length": "IMPORT_LLM_CONTEXT_LENGTH",
     "llm_enable_thinking": "IMPORT_LLM_ENABLE_THINKING",
-    "llm_thinking_mode": "IMPORT_LLM_THINKING_MODE",
-    "llm_review_budget_min": "IMPORT_LLM_REVIEW_BUDGET_MIN",
-    "llm_review_effort": "IMPORT_LLM_REVIEW_EFFORT",
 }.items() if env in os.environ})
 scanner = Scanner(repo, settings)
 business = BusinessAdapter(settings)
@@ -113,16 +109,16 @@ def task_view(row: dict) -> dict:
         "patient_unmatched": "未匹配患者", "skipped": "已跳过", "unstable": "等待文件稳定",
         "matching": "匹配病例", "schema_loading": "读取 CRF", "case_snapshot": "保存原值快照",
         "image_uploading": "上传原图", "ai_suggesting": "AI 建议", "dispute_review": "独立争议复核",
-        "validating": "校验字段", "verifying": "回读核验", "needs_review": "导入未完成",
+        "validating": "校验字段", "verifying": "回读核验", "needs_review": "需要复核",
         "succeeded_with_issues": "已保存有提示",
         "scanned_no_fields": "扫描成功，无可录入字段",
     }.get(status, status or "未知")
     if status == "scanned_no_fields":
         row["status_message"] = row["status_label"]
     elif status in {"succeeded", "succeeded_with_issues"}:
-        row["status_message"] = f"已保存并核验 {row.get('imported_field_count') or 0} 个字段" + ("，部分字段未写入或有提示" if status == "succeeded_with_issues" else "")
+        row["status_message"] = f"已保存并核验 {row.get('imported_field_count') or 0} 个字段" + ("，有待复核提示" if status == "succeeded_with_issues" else "")
     elif status == "needs_review":
-        row["status_message"] = row.get("error_message") or "尚未完成写入核验，请查看导入日志"
+        row["status_message"] = row.get("error_message") or "尚未完成写入核验，请打开详情查看待处理问题"
     elif status in {"api_failed", "ocr_failed", "conflict", "disease_unmatched", "patient_unmatched", "skipped"}:
         row["status_message"] = row.get("error_message") or "处理失败，请打开详情查看原因"
     else:
@@ -130,43 +126,21 @@ def task_view(row: dict) -> dict:
     return row
 
 
-def fetch_task(task_id: int, *, for_log: bool = False):
+def fetch_task(task_id: int):
     with repo.connection() as c:
-        if for_log:
-            # Keep all sections at the same SQLite snapshot, even during a retry.
-            c.execute("BEGIN")
         task = c.execute("SELECT t.*,f.path,f.disease_dir,f.patient_no,f.name,f.sha256,f.mime,f.archived_path FROM tasks t JOIN files f ON f.id=t.file_id WHERE t.id=?", (task_id,)).fetchone()
         if not task:
             return None
         result = task_view(task)
-        if for_log:
-            result["exported_at"] = now()
-            result["events"] = [dict(row) for row in c.execute(
-                "SELECT id,created_at,kind,payload_json FROM events WHERE task_id=? ORDER BY id", (task_id,)
-            )]
         result["ocr"] = None
         ocr_row = c.execute("SELECT * FROM ocr_results WHERE task_id=?", (task_id,)).fetchone()
         if ocr_row:
             result["ocr"] = {**dict(ocr_row), "pages": json.loads(ocr_row["pages_json"] or "[]")}
         result["fields"] = [dict(x) for x in c.execute("SELECT * FROM field_candidates WHERE task_id=? ORDER BY id", (task_id,)).fetchall()]
-        result["coverage"] = [json.loads(row[0]) for row in c.execute(
-            "SELECT payload_json FROM events WHERE task_id=? AND kind='topic.coverage' ORDER BY id", (task_id,))]
-        result["assessments"] = []
-        for row in c.execute("SELECT * FROM candidate_assessments WHERE task_id=? ORDER BY id DESC", (task_id,)):
-            record = dict(row)
-            candidate = json.loads(record.pop("candidate_json"))
-            result["assessments"].append({**record, "candidate": candidate, "reasons": candidate["reasons"]})
         result["issues"] = [{**dict(x), "payload": json.loads(x["payload_json"]), "resolution": json.loads(x["resolution_json"] or "null")} for x in c.execute("SELECT * FROM review_issues WHERE task_id=? ORDER BY id DESC", (task_id,))]
         result["ai_runs"] = [{**dict(x), "input": json.loads(x["input_json"]), "output": json.loads(x["output_json"] or "null")} for x in c.execute("SELECT * FROM ai_runs WHERE task_id=? ORDER BY id", (task_id,))]
         result["images"] = [{**dict(x), "metadata": json.loads(x["metadata_json"]), "form_codes": json.loads(x["form_codes_json"])} for x in c.execute("SELECT * FROM task_images WHERE task_id=? ORDER BY page", (task_id,))]
-        result["write_batches"] = []
-        columns = "*" if for_log else "id,status,candidates_json,created_at,updated_at"
-        for row in c.execute(f"SELECT {columns} FROM write_batches WHERE task_id=? ORDER BY id", (task_id,)):
-            batch = dict(row)
-            batch["candidate_count"] = len(json.loads(batch["candidates_json"]))
-            if not for_log:
-                del batch["candidates_json"]
-            result["write_batches"].append(batch)
+        result["write_batches"] = [{"id": x["id"], "status": x["status"], "candidate_count": len(json.loads(x["candidates_json"])), "created_at": x["created_at"], "updated_at": x["updated_at"]} for x in c.execute("SELECT id,status,candidates_json,created_at,updated_at FROM write_batches WHERE task_id=? ORDER BY id", (task_id,))]
         snapshot = c.execute("SELECT payload_json FROM schema_snapshot_reads WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
         result["schema_snapshot"] = json.loads(snapshot["payload_json"]) if snapshot else None
         if snapshot:
@@ -202,46 +176,22 @@ def fetch_task(task_id: int, *, for_log: bool = False):
         diff_by_id = {str(item.get("field_id")): item for item in result["diff"] if isinstance(item, dict)}
         result["field_matches"] = []
         candidates_by_id = {str(item.get("field_id")): item for item in result["fields"]}
-        # A stored write and a model match are distinct. Only include the
-        # latest assessment round, retaining each occurrence in its own list.
-        from collections import defaultdict, Counter
-        latest = max((a["round_no"] for a in result["assessments"]), default=0)
-        assessed = defaultdict(list)
-        statuses = Counter()
-        open_ids = {i["payload"].get("candidate_id") for i in result["issues"] if i["status"] == "open"}
-        for row in result["assessments"]:
-            if row["round_no"] == latest:
-                item = row["candidate"]
-                assessed[item["field_id"]].append(row)
-                statuses[row["disposition"]] += 1
-        match_fields = result["field_definitions"] or schema_fields or result["fields"]
-        result["matching_counts"] = {
-            "round": latest, "candidates": sum(statuses.values()), "dispositions": dict(statuses),
-            "matched_fields": len(set(assessed).intersection(f.get("field_id") or f.get("id") for f in match_fields if isinstance(f, dict))),
-            "verified": sum(x["decision"] == "verified" for x in result["fields"]),
-            "open_candidates": sum(row["id"] in open_ids for rows in assessed.values() for row in rows),
-        }
+        match_fields = schema_fields or result["fields"]
         for definition in match_fields:
             if not isinstance(definition, dict):
                 continue
-            field_id = str(definition.get("field_id") or definition.get("id") or definition.get("name") or "")
+            field_id = str(definition.get("id") or definition.get("field_id") or definition.get("name") or "")
             if not field_id or field_id == "case_no":
                 continue
             field = candidates_by_id.get(field_id, {})
             match = diff_by_id.get(field_id, {})
-            rows = assessed.get(field_id, [])
-            summaries = [{"id": r["id"], "page": r["candidate"].get("source_page"),
-                          "proposed": r["candidate"].get("proposed_value"), "status": r["disposition"],
-                          "open": r["id"] in open_ids} for r in rows]
             result["field_matches"].append({
                 **field,
                 "field_id": field_id,
                 "field_label": definition.get("label") or definition.get("title") or definition.get("name") or field.get("field_label") or field_id,
-                "candidate_matches": summaries,
-                "recognized": match.get("recognized", field.get("normalized_value")) if not rows else (
-                    summaries[0]["proposed"] if len(rows) == 1 else [s["proposed"] for s in summaries]),
+                "recognized": match.get("recognized", field.get("normalized_value")),
                 "current": match.get("current"),
-                "kind": match.get("kind", field.get("decision") or (rows[0]["disposition"] if rows else "unmapped")),
+                "kind": match.get("kind", "unmapped" if not field.get("normalized_value") else "pending"),
             })
         return result
 
@@ -746,12 +696,6 @@ class ConfigPayload(BaseModel):
     llm_timeout_sec: int | None = Field(default=None, ge=5, le=3600)
     llm_context_length: int | None = Field(default=None, ge=4096, le=1048576)
     llm_enable_thinking: bool | None = None
-    llm_thinking_mode: str | None = None
-    llm_review_budget_min: int | None = Field(default=None, ge=0, le=1440)
-    llm_review_effort: str | None = None
-    llm_review_conflicts: bool | None = None
-    llm_review_objects: bool | None = None
-    llm_review_coverage: bool | None = None
     attachment_endpoint: str | None = None
     auth_uid: str | None = None
     auth_username: str | None = None
@@ -910,19 +854,6 @@ def get_task(task_id: int):
     return value
 
 
-@app.get("/api/tasks/{task_id}/log.txt")
-def export_task_log(task_id: int):
-    task = fetch_task(task_id, for_log=True)
-    if not task:
-        raise HTTPException(404, "任务不存在")
-    stamp = datetime.fromisoformat(task["exported_at"]).strftime("%Y%m%d-%H%M%S-%f")[:-3] + "Z"
-    return StreamingResponse(render_import_log(task), media_type="text/plain", headers={
-        "Content-Disposition": f'attachment; filename="import-{task_id}-{stamp}.txt"',
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-    })
-
-
 @app.get("/api/tasks/{task_id}/file")
 def task_file(task_id: int):
     task = fetch_task(task_id)
@@ -967,7 +898,7 @@ def delete_task(task_id: int):
                 if not row:
                     raise HTTPException(404, "任务不存在")
                 c.execute("DELETE FROM replay_samples WHERE task_id=?", (task_id,))
-                for table in ("saved_proposals", "candidate_assessments", "case_snapshots", "ai_runs", "review_issues", "task_images", "write_batches", "schema_snapshot_reads"):
+                for table in ("case_snapshots", "ai_runs", "review_issues", "task_images", "write_batches", "schema_snapshot_reads"):
                     c.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM events WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM audits WHERE task_id=?", (task_id,))
@@ -1010,13 +941,9 @@ class ManualField(BaseModel):
 
 
 class ResolvePayload(BaseModel):
-    expected_value: object = None
-    candidate_id: int | None = None
-    instance_id: str | None = None
-    source_page: int | None = None
     action: str = "save"
     fields: list[ManualField] = Field(default_factory=list)
-    operator_id: str = ""
+    operator_id: str = "local"
     form_code: str | None = None
 
 
@@ -1049,7 +976,9 @@ def re_evaluate(task_id: int):
             get_pipeline().current_occurrences(task_id)
         except AdapterError as exc:
             raise HTTPException(409, str(exc))
-        update_task(task_id, "queued", "queued", processing_mode="matching", error_code=None, error_message=None, ai_status="queued")
+        with repo.connection() as c:
+            c.execute("UPDATE review_issues SET status='superseded',updated_at=? WHERE task_id=? AND status='open'", (now(), task_id))
+        update_task(task_id, "queued", "queued", error_code=None, error_message=None, ai_status="queued")
         audit(task_id, "re-evaluate")
         return fetch_task(task_id)
 
@@ -1065,23 +994,6 @@ def resolve_issue(task_id: int, issue_id: int, payload: ResolvePayload):
         if not issue:
             raise HTTPException(409, "问题不存在或已处理")
         pipeline = get_pipeline()
-        candidate = issue["payload"].get("candidate") or {}
-        bound = issue["payload"].get("candidate_id")
-        payload.operator_id = (settings.auth_username or settings.auth_uid or payload.operator_id).strip()
-        if payload.operator_id in {"", "auto", "retry"}:
-            raise HTTPException(422, "请指定人工操作者")
-        if bound is not None:
-            if payload.candidate_id != bound or payload.instance_id != candidate["instance_id"]:
-                raise HTTPException(409, "候选或目标实例已变化，请刷新")
-            if payload.action not in {"confirm", "leave_blank", "save"}:
-                raise HTTPException(422, "请明确确认、更正或留空")
-            if payload.source_page not in candidate["report_pages"]:
-                raise HTTPException(422, "请选择本报告的证据页")
-        elif payload.action in {"confirm", "leave_blank"}:
-            raise HTTPException(422, "缺少待裁决候选")
-        old = task.get("schema_snapshot") or {}
-        if bound and payload.action != "leave_blank" and payload.expected_value != candidate.get("current_value"):
-            raise HTTPException(409, "已有值已变化，请刷新核对后再确认")
         try:
             if payload.action == "acknowledge":
                 if not issue["payload"].get("resolved_by_rule"):
@@ -1094,13 +1006,8 @@ def resolve_issue(task_id: int, issue_id: int, payload: ResolvePayload):
                 old = task.get("schema_snapshot")
                 if not old or any(latest.get(k) != old.get(k) for k in ("snapshot_hash", "version_number", "form_id")):
                     raise HTTPException(409, "CRF 已更新或缺少快照，请重新判断")
-                if bound and (candidate["schema_hash"] != latest["snapshot_hash"] or candidate["schema_version"] != latest["version_number"]):
-                    raise HTTPException(409, "候选模板已过期，请重新判断")
                 definitions = field_index(latest)
-                if payload.action == "leave_blank":
-                    if payload.fields:
-                        raise HTTPException(422, "留空不接受写入值")
-                elif payload.action == "link_image":
+                if payload.action == "link_image":
                     code = payload.form_code
                     if code not in {x["form_code"] for x in definitions.values()}:
                         raise HTTPException(422, "子表单不属于当前 CRF")
@@ -1114,79 +1021,41 @@ def resolve_issue(task_id: int, issue_id: int, payload: ResolvePayload):
                         with repo.connection() as c:
                             c.execute("UPDATE task_images SET form_codes_json=?,status='linked' WHERE id=?", (json.dumps(sorted(set(image["form_codes"]) | {code})), image["id"]))
                     update_task(task_id, task["status"], task["stage"], image_status="linked")
-                elif payload.action in {"save", "confirm"}:
-                    if payload.action == "confirm":
-                        if candidate.get("disposition") == "reject" or payload.fields:
-                            raise HTTPException(422, "请修正非法值或直接确认合法候选")
-                        payload = payload.model_copy(update={"fields": [ManualField(
-                            form_code=candidate["form_code"], field_id=candidate["field_id"], value=candidate["final_value"])]})
-                    if not payload.fields or (bound and len(payload.fields) != 1):
-                        raise HTTPException(422, "请单独裁决当前候选")
-                    current = business.current_case(task["case_id"], project, strict=True)
-                    positions = pipeline.current_occurrences(task_id, allow_unverified=True)
+                elif payload.action == "save":
+                    if not payload.fields:
+                        raise HTTPException(422, "至少指定一个待保存字段")
                     final, seen = [], set()
                     for item in payload.fields:
                         definition = definitions.get(item.field_id)
-                        if definition and (definition.get("projection_only") or definition.get("policy", {}).get("role") == "derived"):
-                            raise HTTPException(422, "兼容投影和派生字段只读")
-                        if definition and definition.get("match") == "explicit" and not candidate.get("occurrence_id"):
-                            raise HTTPException(422, "缺少实例编号，请补充关联证据后重新判断")
                         if not definition or definition["form_code"] != item.form_code or item.field_id in seen:
                             raise HTTPException(422, "字段 ID 或子表单不合法/重复")
-                        if bound and item.field_id != candidate["field_id"] and candidate["field_id"] in definitions:
-                            raise HTTPException(422, "只能更正当前候选")
                         seen.add(item.field_id)
                         value, error = validate_value(definition, item.value)
                         if error:
                             raise HTTPException(422, {"code": error, "field_id": item.field_id})
-                        report = candidate.get("source_report") or (issue["payload"].get("report") or {}).get("id") or issue["payload"].get("report_id") or ""
-                        target = {**candidate, "field_id": item.field_id, "form_code": item.form_code, "final_value": value,
-                                  "report_id": report if definition.get("repeat_group") else "",
-                                  "repeat_group": definition.get("repeat_group"), "source_page": payload.source_page or issue["source_page"],
-                                  "issue_id": issue_id, "review_action": payload.action}
-                        actual = pipeline.candidate_actual(definitions, target, current, positions)
-                        expected = candidate.get("current_value") if item.field_id == candidate.get("field_id") else None
-                        if actual != expected and not pipeline.candidate_persisted(definitions, target, current, positions):
-                            if bound:
-                                updated = {**issue["payload"], "candidate": {**candidate, "current_value": actual}}
-                                with repo.connection() as c:
-                                    c.execute("UPDATE review_issues SET payload_json=?,updated_at=? WHERE id=?", (json.dumps(updated, ensure_ascii=False), now(), issue_id))
-                            raise HTTPException(409, "已有值已变化，请刷新核对后再确认")
-                        final.append(target)
-                    targets = [image for image in task["images"] if image["page"] == final[0]["source_page"]]
-                    if not targets:
-                        raise HTTPException(409, "请先上传并选择证据页")
-                    for image in targets:
-                        codes = {x["form_code"] for x in final} - set(image["form_codes"])
-                        forms = [{"code": code, "name": next(" / ".join(x["form_path"][:-1]) for x in definitions.values() if x["form_code"] == code)} for code in sorted(codes)]
-                        if forms:
-                            business.link_image(task["case_id"], project, image["metadata"], forms)
-                            with repo.connection() as c:
-                                c.execute("UPDATE task_images SET form_codes_json=?,status='linked' WHERE id=?", (json.dumps(sorted(set(image["form_codes"]) | codes)), image["id"]))
+                        final.append({"field_id": item.field_id, "form_code": item.form_code, "final_value": value, "repeat_group": definition.get("repeat_group")})
+                    if payload.operator_id == "auto":
+                        raise HTTPException(422, "人工修正必须记录人工操作者")
+                    for image in task["images"]:
+                        forms = [{"code": code, "name": next(" / ".join(x["form_path"][:-1]) for x in definitions.values() if x["form_code"] == code)} for code in sorted({x["form_code"] for x in final} - set(image["form_codes"]))]
+                        business.link_image(task["case_id"], project, image["metadata"], forms)
+                        with repo.connection() as c:
+                            c.execute("UPDATE task_images SET form_codes_json=?,status='linked' WHERE id=?", (json.dumps(sorted(set(image["form_codes"]) | {x["form_code"] for x in final})), image["id"]))
+                    if not task["images"]:
+                        raise HTTPException(409, "原图尚未上传，请先重新判断")
+                    current = business.current_case(task["case_id"], project, strict=True)
                     pipeline.save_verified(task_id, project, latest, current, final, payload.operator_id)
-                    update_task(task_id, task["status"], task["stage"], image_status="linked" if all(
-                        x["form_codes"] or x in targets for x in task["images"]) else "pending")
                 else:
                     raise HTTPException(422, "未知人工处理动作")
-            resolution = {**payload.model_dump(), "schema_version": old.get("version_number"),
-                          "schema_hash": old.get("snapshot_hash"), "form_id": old.get("form_id")}
+            resolution = payload.model_dump()
             with repo.connection() as c:
                 c.execute("UPDATE review_issues SET status='resolved',resolution_json=?,resolved_by=?,resolved_at=?,updated_at=? WHERE id=? AND task_id=?", (json.dumps(resolution, ensure_ascii=False), payload.operator_id, now(), now(), issue_id, task_id))
             audit(task_id, "issue.resolved", issue["payload"], resolution, payload.operator_id)
             repo.save_event("issue.resolved", {"issue_id": issue_id}, task_id)
-            if payload.action == "leave_blank":
-                with repo.connection() as c:
-                    pending = c.execute("SELECT 1 FROM write_batches WHERE task_id=? AND status NOT IN ('verified','superseded')", (task_id,)).fetchone()
-                if pending:
-                    try:
-                        pipeline.recheck(task_id, finish=False)
-                    except AdapterError:
-                        # The decision is durable even if a different batch is still pending.
-                        pass
             pipeline.finish(task_id)
             return fetch_task(task_id)
         except (AdapterError, ValueError) as exc:
-            update_task(task_id, "needs_review", "needs_review", error_code=getattr(exc, "code", "group_instance_invalid"), error_message=str(exc))
+            pipeline.issue(task_id, getattr(exc, "code", "group_instance_invalid"), {"message": str(exc)}, severity="error")
             raise HTTPException(409, str(exc))
 
 
@@ -1237,11 +1106,6 @@ def retry_ocr_task(task_id: int):
 @app.post("/api/tasks/{task_id}/retry-matching")
 def retry_matching_task(task_id: int):
     return queue_task_retry(task_id, "matching", "retry_matching")
-
-
-@app.post("/api/tasks/{task_id}/retry-saved")
-def retry_saved_task(task_id: int):
-    return queue_task_retry(task_id, "saved", "retry_saved")
 
 
 @app.post("/api/tasks/{task_id}/retry-write")

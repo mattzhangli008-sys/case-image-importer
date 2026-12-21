@@ -328,32 +328,15 @@ class BusinessAdapter:
     def crf_version(self, project: dict):
         from .crf import unwrap
         try:
-            code = str(project["code"])
-            response = self._get_json(f"{self.s.system_api_url}/api/sys/disease/list", params={"code": code})
-            payload = unwrap(response) if isinstance(response, dict) and "data" in response else response
-            if isinstance(payload, dict):
-                payload = next((payload[k] for k in ("items", "list", "records") if k in payload), payload)
-            single = isinstance(payload, dict)
-            rows = [payload] if single else [r for r in payload if isinstance(r, dict)] if isinstance(payload, list) else []
-            matches = [r for r in rows if str(r.get("code") or r.get("dr_code") or (code if single else "")) == code]
-            versions = []
-            for row in matches:
-                version = str(row.get("version_number") or row.get("version") or "").strip()
-                if re.fullmatch(r"[0-9]+(?:[.][0-9]+)*", version):
-                    versions.append((tuple(map(int, version.split("."))), {**row, "code": code, "version_number": version}))
-            if versions:
-                latest = max(key for key, _ in versions)
-                winners = [row for key, row in versions if key == latest]
-                if all(row == winners[0] for row in winners):
-                    return winners[0]
-            elif len(matches) == 1 and matches[0].get("form_id") and all(
-                not str(matches[0].get(key) or "").strip() for key in ("version_number", "version")
-            ):
-                return {**matches[0], "code": code, "version_number": "unknown"}
-            message = "当前专病库未匹配版本记录" if not matches else "不能确定唯一有效数字版本号"
-            keys = ("code", "dr_code", "version_number", "version")
-            raise ValueError(message + "；" + json.dumps({"请求专病库code": code,
-                "返回版本记录": [{k: row.get(k, "<缺失>") for k in keys} for row in rows]}, ensure_ascii=False))
+            payload = unwrap(self._get_json(f"{self.s.system_api_url}/api/sys/disease/list", params={"code": project["code"]}))
+            if isinstance(payload, dict) and "version_number" not in payload:
+                payload = payload.get("items", payload.get("list", payload.get("records")))
+            if isinstance(payload, list):
+                matches = [x for x in payload if isinstance(x, dict) and str(x.get("code") or x.get("dr_code")) == str(project["code"])]
+                payload = matches[0] if len(matches) == 1 else None
+            if not isinstance(payload, dict) or payload.get("version_number") in (None, ""):
+                raise ValueError("专病库版本接口未返回唯一版本记录")
+            return {**payload, "code": str(project["code"])}
         except ValueError as exc:
             raise AdapterError("schema_fetch_failed", str(exc)) from exc
 
@@ -378,12 +361,9 @@ class BusinessAdapter:
                 raise ValueError("CRF 字典格式无效")
             after = self.crf_version(project)
             if any(version_data.get(k) != after.get(k) for k in ("version_number", "form_id", "crf_update_time")):
-                detail = {label: {k: row.get(k) for k in ("version_number", "form_id", "crf_update_time")}
-                          for label, row in (("下载前", version_data), ("下载后", after))}
-                raise AdapterError("schema_changed", "下载 CRF 期间版本发生变化，请重新判断；" + json.dumps(detail, ensure_ascii=False))
+                raise AdapterError("schema_changed", "下载 CRF 期间版本发生变化，请重新判断")
             version_data.setdefault("code", code)
-            from .template_rules import attachment
-            return build_snapshot(version_data, schema, template, dictionary, rules=attachment(template, code))
+            return build_snapshot(version_data, schema, template, dictionary)
         except (AdapterError, ValueError, TypeError, KeyError) as exc:
             if isinstance(exc, AdapterError):
                 raise

@@ -2,25 +2,12 @@
 from collections import defaultdict
 
 
-def target_key(item):
-    """Explicit identities span reports. Keep legacy report slots isolated."""
-    ref = item.get("occurrence_id") or ""
-    return ("" if ref else item.get("report_id") or "", ref)
-
-
 def candidate_key(item):
-    return item["field_id"], *target_key(item)
-
-
-def row_key(parent, item):
-    report, ref = target_key(item)
-    if ref:
-        return f"{parent}@{len(ref)}:{ref}"
-    return parent + "#" + report if report else parent
+    return item["field_id"], item.get("report_id") or ""
 
 
 def plan_write_batches(fields, candidates, *, scalar_limit=50):
-    """Keep one instance atomic; join dependencies before packing scalars."""
+    """Keep one report row atomic; join dependencies before packing scalars."""
     parents = list(range(len(candidates)))
 
     def root(index):
@@ -32,21 +19,16 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
     def join(left, right):
         parents[root(right)] = root(left)
 
-    rows, by_field, tables = {}, defaultdict(list), {}
+    rows, by_field = {}, defaultdict(list)
     for index, item in enumerate(candidates):
         field = fields.get(item["field_id"], {})
         by_field[item["field_id"]].append(index)
         parent = field.get("repeat_group")
         if parent:
-            key = row_key(parent, item)
+            key = parent, item.get("report_id") or ""
             if key in rows:
                 join(index, rows[key])
             rows[key] = index
-            if item.get("mapped_by") == "source_row":
-                table = parent, item.get("report_id")
-                if table in tables:
-                    join(index, tables[table])
-                tables[table] = index
 
     for index, item in enumerate(candidates):
         field = fields.get(item["field_id"], {})
@@ -60,10 +42,10 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
                 target = candidates[other]
                 target_field = fields.get(target["field_id"], {})
                 # A scalar prerequisite applies to all rows. A row child can
-                # only satisfy a dependency in that same occurrence.
+                # only satisfy a dependency in that same report occurrence.
                 if not target_field.get("repeat_group") or (
                     target_field.get("repeat_group") == field.get("repeat_group")
-                    and target_key(target) == target_key(item)
+                    and (target.get("report_id") or "") == (item.get("report_id") or "")
                 ):
                     join(index, other)
 
@@ -76,10 +58,6 @@ def plan_write_batches(fields, candidates, *, scalar_limit=50):
         has_rows = any(fields.get(item["field_id"], {}).get("repeat_group") for item in component)
         forms = {fields.get(item["field_id"], {}).get("form_code", item.get("form_code", "")) for item in component}
         if has_rows or len(forms) != 1:
-            # Use source order for new rows even when the model emits columns
-            # or old pending items out of order. Existing positions stay pinned.
-            if all(x.get("mapped_by") == "source_row" for x in component):
-                component.sort(key=lambda x: (x.get("source_page") or 0, x.get("layout", {}).get("start", 0)))
             batches.append(component)
             continue
         form = next(iter(forms))
