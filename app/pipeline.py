@@ -30,9 +30,17 @@ class Pipeline:
     def task(self, task_id):
         with self.repo.connection() as c:
             row = c.execute("SELECT t.*,f.path,f.disease_dir,f.patient_no,f.name FROM tasks t JOIN files f ON f.id=t.file_id WHERE t.id=?", (task_id,)).fetchone()
+            members = c.execute("SELECT f.path FROM report_members m JOIN files f ON f.id=m.file_id WHERE m.task_id=? ORDER BY m.page", (task_id,)).fetchall() if row else []
         if not row:
             raise AdapterError("task_not_found", "任务不存在")
-        return dict(row)
+        task = dict(row)
+        task["member_paths"] = [x["path"] for x in members] if members else [task["path"]]
+        return task
+
+    def render_task(self, task):
+        paths = task.get("member_paths") or [task["path"]]
+        source = tuple(Path(path) for path in paths) if len(paths) > 1 else Path(paths[0])
+        return self.render(source)
 
     def stage(self, task_id, stage, **kwargs):
         self.update(task_id, stage, stage, **kwargs)
@@ -899,7 +907,7 @@ class Pipeline:
     def retry_ocr(self, task_id, task):
         pages = []
         self.stage(task_id, "ocr_running", ai_status="queued")
-        with self.render(Path(task["path"])) as rendered:
+        with self.render_task(task) as rendered:
             for path, page in rendered:
                 try:
                     result = OCRAdapter(self.s).extract(path)
@@ -1004,7 +1012,7 @@ class Pipeline:
                 # waits until matching confirms each page's owning form.
                 if not analyze_only:
                     self.stage(task_id, "image_uploading", image_status="uploading")
-                with self.render(Path(task["path"])) as rendered:
+                with self.render_task(task) as rendered:
                     for path, page in rendered:
                         with self.repo.connection() as c:
                             cached = c.execute("SELECT * FROM task_images WHERE task_id=? AND page=?", (task_id, page)).fetchone()

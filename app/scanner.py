@@ -44,6 +44,20 @@ class Scanner:
                     patient_files = sorted(patient.rglob("*"))
                     page_group_children = {}
                     page_group_members = {}
+                    pending_report_members = []
+                    image_suffixes = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+                    directories = {path.parent for path in patient_files if path.is_file()}
+                    for directory in directories:
+                        images = tuple(sorted(path for path in directory.iterdir()
+                                              if path.is_file() and path.suffix.lower() in image_suffixes
+                                              and not path.name.startswith(".")))
+                        unassigned = tuple(path for path in images if not c.execute(
+                            "SELECT 1 FROM files f LEFT JOIN tasks t ON t.file_id=f.id LEFT JOIN report_members m ON m.file_id=f.id WHERE f.path=? AND (t.id IS NOT NULL OR m.file_id IS NOT NULL)",
+                            (str(path),),
+                        ).fetchone())
+                        if len(unassigned) > 1:
+                            page_group_members[unassigned[0]] = unassigned
+                            page_group_children.update({path: unassigned[0] for path in unassigned[1:]})
                     for directory in {path.parent for path in patient_files if path.is_file()}:
                         for group in numbered_page_groups(directory):
                             # Existing per-page task histories must remain
@@ -53,7 +67,7 @@ class Scanner:
                                 continue
                             anchor = group[0]
                             page_group_children.update({path: anchor for path in group[1:]})
-                            page_group_members[anchor] = group
+                            page_group_members.setdefault(anchor, group)
                     for path in patient_files:
                         relative_parts = path.relative_to(patient).parts
                         if not path.is_file() or any(part.startswith(".") for part in relative_parts):
@@ -72,11 +86,17 @@ class Scanner:
                             VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,sha256=COALESCE(excluded.sha256,files.sha256),mime=excluded.mime,stable_count=excluded.stable_count,last_seen_at=excluded.last_seen_at""",
                             (str(path), disease.name, patient.name, path.name, stat.st_size, stat.st_mtime_ns, sha, mimetypes.guess_type(path.name)[0] or "application/octet-stream", stable_count, existing["first_seen_at"] if existing else now(), now()))
                         file_row = c.execute("SELECT * FROM files WHERE path=?", (str(path),)).fetchone()
+                        if c.execute("SELECT 1 FROM report_members WHERE file_id=?", (file_row["id"],)).fetchone():
+                            continue
                         anchor = page_group_children.get(path)
                         if anchor is not None:
                             continue
                         group = page_group_members.get(path)
-                        if group and self.settings.stability_seconds > 0 and any(os.path.getmtime(page) + self.settings.stability_seconds > __import__('time').time() for page in group):
+                        if group and self.settings.stability_seconds > 0 and any(
+                            os.path.getmtime(page) + self.settings.stability_seconds > __import__('time').time()
+                            or (c.execute("SELECT stable_count FROM files WHERE path=?", (str(page),)).fetchone() or [0])[0] < 2
+                            for page in group
+                        ):
                             unstable += 1
                             continue
                         if stable_count < 2 and self.settings.stability_seconds > 0 and (os.path.getmtime(path) + self.settings.stability_seconds > __import__('time').time()):
@@ -94,6 +114,13 @@ class Scanner:
                             # A scan is read-only for stable tasks. Refresh the
                             # timestamp only when an unstable task becomes ready.
                             c.execute("UPDATE tasks SET status='discovered',stage='discovered',updated_at=? WHERE file_id=?", (now(), file_row["id"]))
+                        if group:
+                            pending_report_members.append((int(c.execute("SELECT id FROM tasks WHERE file_id=?", (file_row["id"],)).fetchone()[0]), group))
+                    for task_id, members in pending_report_members:
+                        for page_number, member in enumerate(members, start=1):
+                            row = c.execute("SELECT id FROM files WHERE path=?", (str(member),)).fetchone()
+                            if row:
+                                c.execute("INSERT OR IGNORE INTO report_members(task_id,file_id,page) VALUES(?,?,?)", (task_id, row["id"], page_number))
             if full:
                 # Keep history, but expose deleted source files as an actionable task error.
                 for row in c.execute("SELECT * FROM files").fetchall():

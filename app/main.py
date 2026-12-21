@@ -139,6 +139,8 @@ def fetch_task(task_id: int, *, for_log: bool = False):
         if not task:
             return None
         result = task_view(task)
+        members = c.execute("SELECT f.path,f.name,m.page FROM report_members m JOIN files f ON f.id=m.file_id WHERE m.task_id=? ORDER BY m.page", (task_id,)).fetchall()
+        result["report_members"] = [dict(x) for x in members] or [{"path": task["path"], "name": task["name"], "page": 1}]
         if for_log:
             result["exported_at"] = now()
             result["events"] = [dict(row) for row in c.execute(
@@ -529,6 +531,14 @@ def processing_images(path: Path):
     keeps the normal image upload/recognition path unchanged and avoids leaving
     derived files in the user's inbox.
     """
+    if isinstance(path, (tuple, list)):
+        page_number = 1
+        for source in path:
+            with processing_images(Path(source)) as rendered:
+                for image_path, _ in rendered:
+                    yield image_path, page_number
+                    page_number += 1
+        return
     if path.suffix.lower() != ".pdf":
         group = numbered_page_group(path)
         if group:
