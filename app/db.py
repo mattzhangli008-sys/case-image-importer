@@ -54,6 +54,14 @@ class Repository:
             CREATE TABLE IF NOT EXISTS task_images (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), page INTEGER NOT NULL, metadata_json TEXT NOT NULL, form_codes_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL, UNIQUE(task_id,page));
             CREATE TABLE IF NOT EXISTS schema_snapshot_reads (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), payload_json TEXT NOT NULL, read_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS write_batches (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id), payload_json TEXT NOT NULL, occurrences_json TEXT NOT NULL, status TEXT NOT NULL, actual_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            -- Durable evidence graph used by the staged importer. These tables
+            -- are additive so existing task history remains readable.
+            CREATE TABLE IF NOT EXISTS source_reports (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, directory_path TEXT NOT NULL, freeze_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'frozen', predecessor_id INTEGER REFERENCES source_reports(id), created_at TEXT NOT NULL, UNIQUE(task_id));
+            CREATE TABLE IF NOT EXISTS page_form_assignments (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, image_id INTEGER, page INTEGER NOT NULL, form_code TEXT, form_name TEXT, form_category TEXT, temporal_phase TEXT, certainty TEXT NOT NULL DEFAULT 'unresolved', evidence_json TEXT NOT NULL DEFAULT '{}', crf_snapshot_hash TEXT, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(task_id,page,version));
+            CREATE TABLE IF NOT EXISTS examinations (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, form_code TEXT, repeat_group TEXT, examination_key TEXT, report_no TEXT, examination_time TEXT, specimen_no TEXT, temporal_phase TEXT, status TEXT NOT NULL DEFAULT 'unresolved', evidence_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(task_id,examination_key));
+            CREATE TABLE IF NOT EXISTS candidate_evidence (id INTEGER PRIMARY KEY, candidate_id INTEGER REFERENCES field_candidates(id) ON DELETE CASCADE, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, image_id INTEGER, cell_id TEXT, source_form_code TEXT, examination_id INTEGER REFERENCES examinations(id), raw_text TEXT, normalized_value_json TEXT, rejection_code TEXT, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS cross_form_reviews (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, field_id TEXT NOT NULL, examination_id INTEGER, candidate_ids_json TEXT NOT NULL, input_json TEXT NOT NULL, output_json TEXT, decision TEXT NOT NULL, policy_version TEXT, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ocr_versions (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, image_id INTEGER, page INTEGER, provider TEXT, model TEXT, version INTEGER NOT NULL DEFAULT 1, input_fingerprint TEXT, output_json TEXT NOT NULL, quality_status TEXT NOT NULL DEFAULT 'unreviewed', created_at TEXT NOT NULL, UNIQUE(task_id,page,version));
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
             CREATE INDEX IF NOT EXISTS idx_events_id ON events(id);
             """)
@@ -116,6 +124,19 @@ class Repository:
                 c.execute("ALTER TABLE write_batches ADD COLUMN candidates_json TEXT NOT NULL DEFAULT '[]'")
             if "case_status_before" not in write_columns:
                 c.execute("ALTER TABLE write_batches ADD COLUMN case_status_before TEXT")
+            if "old_values_json" not in write_columns:
+                c.execute("ALTER TABLE write_batches ADD COLUMN old_values_json TEXT NOT NULL DEFAULT '{}'")
+            ai_columns = {row[1] for row in c.execute("PRAGMA table_info(ai_runs)")}
+            for column, definition in (("policy_version", "TEXT"), ("stage_profile_json", "TEXT"), ("request_json", "TEXT"), ("usage_json", "TEXT"), ("elapsed_ms", "INTEGER"), ("finish_reason", "TEXT"), ("endpoint_version", "TEXT"), ("cache_status", "TEXT")):
+                if column not in ai_columns:
+                    c.execute(f"ALTER TABLE ai_runs ADD COLUMN {column} {definition}")
+            task_columns = {row[1] for row in c.execute("PRAGMA table_info(tasks)")}
+            if "policy_snapshot_json" not in task_columns:
+                c.execute("ALTER TABLE tasks ADD COLUMN policy_snapshot_json TEXT")
+            ocr_columns = {row[1] for row in c.execute("PRAGMA table_info(ocr_results)")}
+            for column, definition in (("structured_json", "TEXT"), ("input_fingerprint", "TEXT"), ("ocr_version", "INTEGER NOT NULL DEFAULT 1"), ("quality_status", "TEXT NOT NULL DEFAULT 'unreviewed'")):
+                if column not in ocr_columns:
+                    c.execute(f"ALTER TABLE ocr_results ADD COLUMN {column} {definition}")
 
     @staticmethod
     def row(row):
@@ -139,4 +160,38 @@ class Repository:
     def save_settings(self, payload: dict):
         with self.connection() as c:
             c.execute("INSERT INTO settings(id,payload,updated_at) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at", (json.dumps(payload, ensure_ascii=False), now()))
+
+    def freeze_source_report(self, task_id: int, directory_path: str, members: list[dict], freeze_hash: str, predecessor_id: int | None = None):
+        """Persist the pre-OCR directory freeze and its immutable member list."""
+        with self.connection() as c:
+            c.execute("INSERT INTO source_reports(task_id,directory_path,freeze_hash,predecessor_id,created_at) VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET directory_path=excluded.directory_path,freeze_hash=excluded.freeze_hash", (task_id, directory_path, freeze_hash, predecessor_id, now()))
+            report_id = c.execute("SELECT id FROM source_reports WHERE task_id=?", (task_id,)).fetchone()[0]
+            for member in members:
+                c.execute("INSERT OR IGNORE INTO report_members(task_id,file_id,page) VALUES(?,?,?)", (task_id, member["file_id"], member["page"]))
+            return report_id
+
+    def save_page_assignment(self, task_id: int, page: int, assignment: dict, *, image_id: int | None = None, snapshot_hash: str | None = None):
+        with self.connection() as c:
+            previous = c.execute("SELECT COALESCE(MAX(version),0) FROM page_form_assignments WHERE task_id=? AND page=?", (task_id, page)).fetchone()[0]
+            version = int(previous) + 1
+            c.execute("INSERT INTO page_form_assignments(task_id,image_id,page,form_code,form_name,form_category,temporal_phase,certainty,evidence_json,crf_snapshot_hash,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (task_id, image_id, page, assignment.get("form_code"), assignment.get("form_name"), assignment.get("form_category"), assignment.get("temporal_phase"), assignment.get("certainty", "unresolved"), json.dumps(assignment.get("evidence", {}), ensure_ascii=False), snapshot_hash, version, now(), now()))
+            return c.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    def save_examination(self, task_id: int, examination: dict):
+        key = examination.get("examination_key") or json.dumps({k: examination.get(k) for k in ("form_code", "report_no", "examination_time", "specimen_no", "temporal_phase")}, ensure_ascii=False, sort_keys=True)
+        with self.connection() as c:
+            c.execute("INSERT INTO examinations(task_id,form_code,repeat_group,examination_key,report_no,examination_time,specimen_no,temporal_phase,status,evidence_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,examination_key) DO UPDATE SET status=excluded.status,evidence_json=excluded.evidence_json,updated_at=excluded.updated_at", (task_id, examination.get("form_code"), examination.get("repeat_group"), key, examination.get("report_no"), examination.get("examination_time"), examination.get("specimen_no"), examination.get("temporal_phase"), examination.get("status", "unresolved"), json.dumps(examination.get("evidence", {}), ensure_ascii=False), now(), now()))
+            return c.execute("SELECT id FROM examinations WHERE task_id=? AND examination_key=?", (task_id, key)).fetchone()[0]
+
+    def save_cross_form_review(self, task_id: int, field_id: str, candidate_ids: list[int], input_payload: dict, output_payload: dict | None, decision: str, policy_version: str):
+        with self.connection() as c:
+            cur = c.execute("INSERT INTO cross_form_reviews(task_id,field_id,candidate_ids_json,input_json,output_json,decision,policy_version,created_at) VALUES(?,?,?,?,?,?,?,?)", (task_id, field_id, json.dumps(candidate_ids), json.dumps(input_payload, ensure_ascii=False), json.dumps(output_payload, ensure_ascii=False) if output_payload is not None else None, decision, policy_version, now()))
+            return cur.lastrowid
+
+    def save_ocr_version(self, task_id: int, page: int, payload: dict, *, provider: str | None = None, model: str | None = None, input_fingerprint: str | None = None, quality_status: str = "unreviewed"):
+        with self.connection() as c:
+            previous = c.execute("SELECT COALESCE(MAX(version),0) FROM ocr_versions WHERE task_id=? AND page=?", (task_id, page)).fetchone()[0]
+            version = int(previous) + 1
+            cur = c.execute("INSERT INTO ocr_versions(task_id,page,provider,model,version,input_fingerprint,output_json,quality_status,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (task_id, page, provider, model, version, input_fingerprint, json.dumps(payload, ensure_ascii=False), quality_status, now()))
+            return cur.lastrowid, version
 

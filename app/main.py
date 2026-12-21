@@ -40,6 +40,9 @@ settings.apply({key: os.environ[env] for key, env in {
     "llm_dispute_rounds": "IMPORT_LLM_DISPUTE_ROUNDS", "llm_timeout_sec": "IMPORT_LLM_TIMEOUT_SEC",
     "llm_context_length": "IMPORT_LLM_CONTEXT_LENGTH",
     "llm_enable_thinking": "IMPORT_LLM_ENABLE_THINKING",
+    "llm_unknown_phase_thinking": "IMPORT_LLM_UNKNOWN_PHASE_THINKING",
+    "llm_policy_version": "IMPORT_LLM_POLICY_VERSION",
+    "llm_stage_profiles": "IMPORT_LLM_STAGE_PROFILES",
 }.items() if env in os.environ})
 scanner = Scanner(repo, settings)
 business = BusinessAdapter(settings)
@@ -109,6 +112,9 @@ def task_view(row: dict) -> dict:
         "ocr_failed": "识别失败", "disease_unmatched": "未匹配专病库",
         "patient_unmatched": "未匹配患者", "skipped": "已跳过", "unstable": "等待文件稳定",
         "matching": "匹配病例", "schema_loading": "读取 CRF", "case_snapshot": "保存原值快照",
+        "collecting_files": "冻结目录文件", "ocr_transcribe": "转录图片文字", "page_form_matching": "匹配图片子表单",
+        "temporal_matching": "核对前后阶段", "examination_grouping": "划分检查实例", "extract_fields": "提取字段候选",
+        "cross_form_review": "审核跨表单证据", "planning_write": "规划写入", "structured": "整理 OCR 表格",
         "image_uploading": "上传原图", "ai_suggesting": "AI 建议", "dispute_review": "独立争议复核",
         "validating": "校验字段", "verifying": "回读核验", "needs_review": "需要复核",
         "succeeded_with_issues": "已保存有提示",
@@ -150,19 +156,29 @@ def fetch_task(task_id: int, *, for_log: bool = False):
         result["ocr"] = None
         ocr_row = c.execute("SELECT * FROM ocr_results WHERE task_id=?", (task_id,)).fetchone()
         if ocr_row:
-            result["ocr"] = {**dict(ocr_row), "pages": json.loads(ocr_row["pages_json"] or "[]")}
+            result["ocr"] = {**dict(ocr_row), "pages": json.loads(ocr_row["pages_json"] or "[]"), "structured": json.loads(ocr_row["structured_json"] or "{}") if "structured_json" in ocr_row.keys() else {}}
+        result["ocr_versions"] = [{**dict(x), "output": json.loads(x["output_json"] or "{}")} for x in c.execute("SELECT * FROM ocr_versions WHERE task_id=? ORDER BY page,version", (task_id,)).fetchall()]
         result["fields"] = [dict(x) for x in c.execute("SELECT * FROM field_candidates WHERE task_id=? ORDER BY id", (task_id,)).fetchall()]
         result["issues"] = [{**dict(x), "payload": json.loads(x["payload_json"]), "resolution": json.loads(x["resolution_json"] or "null")} for x in c.execute("SELECT * FROM review_issues WHERE task_id=? ORDER BY id DESC", (task_id,))]
         result["ai_runs"] = [{**dict(x), "input": json.loads(x["input_json"]), "output": json.loads(x["output_json"] or "null")} for x in c.execute("SELECT * FROM ai_runs WHERE task_id=? ORDER BY id", (task_id,))]
         result["images"] = [{**dict(x), "metadata": json.loads(x["metadata_json"]), "form_codes": json.loads(x["form_codes_json"])} for x in c.execute("SELECT * FROM task_images WHERE task_id=? ORDER BY page", (task_id,))]
         result["write_batches"] = []
-        columns = "*" if for_log else "id,status,candidates_json,created_at,updated_at"
+        columns = "*" if for_log else "id,status,candidates_json,old_values_json,created_at,updated_at"
         for row in c.execute(f"SELECT {columns} FROM write_batches WHERE task_id=? ORDER BY id", (task_id,)):
             batch = dict(row)
             batch["candidate_count"] = len(json.loads(batch["candidates_json"] or "[]"))
+            if batch.get("old_values_json") is not None:
+                batch["old_values"] = json.loads(batch.pop("old_values_json") or "{}")
             if not for_log:
                 del batch["candidates_json"]
             result["write_batches"].append(batch)
+        result["source_reports"] = [dict(x) for x in c.execute("SELECT * FROM source_reports WHERE task_id=? ORDER BY id", (task_id,)).fetchall()]
+        result["page_form_assignments"] = []
+        for row in c.execute("SELECT * FROM page_form_assignments WHERE task_id=? AND version=(SELECT MAX(version) FROM page_form_assignments p2 WHERE p2.task_id=page_form_assignments.task_id AND p2.page=page_form_assignments.page) ORDER BY page", (task_id,)).fetchall():
+            item = dict(row)
+            item["evidence"] = json.loads(item.pop("evidence_json") or "{}")
+            result["page_form_assignments"].append(item)
+        result["examinations"] = [dict(x) for x in c.execute("SELECT * FROM examinations WHERE task_id=? ORDER BY id", (task_id,)).fetchall()]
         snapshot = c.execute("SELECT payload_json FROM schema_snapshot_reads WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
         result["schema_snapshot"] = json.loads(snapshot["payload_json"]) if snapshot else None
         if snapshot:
@@ -728,6 +744,9 @@ class ConfigPayload(BaseModel):
     execution_mode: str | None = None
     ocr_provider: str | None = None
     llm_enable_thinking: bool | None = None
+    llm_unknown_phase_thinking: bool | None = None
+    llm_policy_version: str | None = None
+    llm_stage_profiles: dict | None = None
     attachment_endpoint: str | None = None
     auth_uid: str | None = None
     auth_username: str | None = None
@@ -859,6 +878,15 @@ def pause_import():
     return {"running": running}
 
 
+@app.post("/api/import/stop-write")
+def stop_write():
+    """Stop future automatic business writes while retaining local analysis."""
+    settings.apply({"execution_mode": "analyze"})
+    repo.save_settings(settings.storage())
+    repo.save_event("import.write_stopped", {"execution_mode": "analyze"})
+    return {"running": running, "execution_mode": settings.execution_mode}
+
+
 @app.get("/api/tasks")
 def list_tasks(status: str | None = None, disease: str | None = None, patient: str | None = None, error_type: str | None = None, bucket: str = Query("all", pattern="^(all|success|failed)$"), page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=500)):
     clauses, params = ["1=1"], []
@@ -947,10 +975,11 @@ def delete_task(task_id: int):
                 if not row:
                     raise HTTPException(404, "任务不存在")
                 c.execute("DELETE FROM replay_samples WHERE task_id=?", (task_id,))
-                for table in ("case_snapshots", "ai_runs", "review_issues", "task_images", "write_batches", "schema_snapshot_reads"):
+                for table in ("case_snapshots", "ai_runs", "review_issues", "task_images", "write_batches", "schema_snapshot_reads", "source_reports", "page_form_assignments", "examinations", "candidate_evidence", "cross_form_reviews", "ocr_versions"):
                     c.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM events WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM audits WHERE task_id=?", (task_id,))
+                c.execute("DELETE FROM candidate_evidence WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM field_candidates WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM ocr_results WHERE task_id=?", (task_id,))
                 c.execute("DELETE FROM tasks WHERE id=?", (task_id,))
@@ -996,6 +1025,22 @@ class ResolvePayload(BaseModel):
     form_code: str | None = None
 
 
+class PageFormAssignmentPayload(BaseModel):
+    page: int = Field(ge=1)
+    form_code: str | None = None
+    form_name: str | None = None
+    form_category: str | None = None
+    temporal_phase: str | None = None
+    certainty: str = "determined"
+    evidence: list[str] = Field(default_factory=list)
+    operator_id: str = "local"
+
+
+class OCRLayoutRetryPayload(BaseModel):
+    page: int = Field(ge=1)
+    region: dict = Field(default_factory=dict)
+
+
 @app.post("/api/tasks/{task_id}/recheck")
 def recheck_task(task_id: int):
     with task_lock(task_id):
@@ -1014,6 +1059,57 @@ def get_issues(task_id: int):
     if not task:
         raise HTTPException(404, "任务不存在")
     return task["issues"]
+
+
+@app.get("/api/tasks/{task_id}/evidence")
+def task_evidence(task_id: int):
+    task = fetch_task(task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    return {"task_id": task_id, "source_reports": task.get("source_reports", []), "members": task.get("report_members", []), "ocr_versions": task.get("ocr_versions", []), "page_form_assignments": task.get("page_form_assignments", []), "examinations": task.get("examinations", []), "fields": task.get("fields", []), "issues": task.get("issues", [])}
+
+
+@app.post("/api/tasks/{task_id}/page-form-assignment")
+def update_page_form_assignment(task_id: int, payload: PageFormAssignmentPayload):
+    task = fetch_task(task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    snapshot = task.get("schema_snapshot")
+    if not snapshot:
+        raise HTTPException(409, "任务尚未读取 CRF")
+    valid_forms = {field["form_code"] for field in normalize_fields(snapshot)}
+    if payload.form_code is not None and payload.form_code not in valid_forms:
+        raise HTTPException(422, "子表单不属于当前 CRF")
+    if payload.certainty not in {"determined", "mixed", "unresolved"}:
+        raise HTTPException(422, "certainty 必须是 determined、mixed 或 unresolved")
+    assignment = payload.model_dump(exclude={"page", "operator_id"})
+    repo.save_page_assignment(task_id, payload.page, assignment, snapshot_hash=snapshot.get("snapshot_hash"))
+    with repo.connection() as c:
+        c.execute("UPDATE field_candidates SET decision='invalidated' WHERE task_id=? AND source_page=? AND decision IN ('validated','unverified')", (task_id, payload.page))
+        c.execute("UPDATE review_issues SET status='superseded',updated_at=? WHERE task_id=? AND source_page=? AND status='open'", (now(), task_id, payload.page))
+    audit(task_id, "page_form_assignment.corrected", None, assignment, payload.operator_id)
+    repo.save_event("page_form_assignment.corrected", {"page": payload.page, "form_code": payload.form_code, "operator_id": payload.operator_id}, task_id)
+    return fetch_task(task_id)
+
+
+@app.post("/api/tasks/{task_id}/ocr-layout-retry")
+def retry_ocr_layout(task_id: int, payload: OCRLayoutRetryPayload):
+    task = fetch_task(task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    try:
+        result = get_pipeline().retry_ocr_layout(task_id, task, payload.page, payload.region)
+        return {"task_id": task_id, "result": result, "task": fetch_task(task_id)}
+    except AdapterError as exc:
+        raise HTTPException(409, str(exc))
+
+
+@app.get("/api/tasks/{task_id}/policy")
+def task_policy(task_id: int):
+    task = fetch_task(task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    return {"task_id": task_id, "policy_snapshot": json.loads(task.get("policy_snapshot_json") or "{}"), "ai_runs": task.get("ai_runs", [])}
 
 
 @app.post("/api/tasks/{task_id}/re-evaluate")

@@ -83,7 +83,8 @@ class Pipeline:
             if cached:
                 self.repo.save_event("ai." + phase + ".reused", {"run_id": cached["id"], "report": inputs.get("report")}, task_id)
                 return json.loads(cached["output_json"])
-            row = c.execute("INSERT INTO ai_runs(task_id,phase,round_no,provider,model,prompt_version,input_json,status,created_at) VALUES(?,?,?,?,?,?,?,'running',?)", (task_id, phase, round_no, client.s.llm_provider, client.s.llm_model, _PROMPT_VERSION, serialized, now()))
+            profile = stage_profile = __import__("app.ai", fromlist=["stage_profile"]).stage_profile(phase, (getattr(client.s, "llm_stage_profiles", None) or {}).get(phase))
+            row = c.execute("INSERT INTO ai_runs(task_id,phase,round_no,provider,model,prompt_version,input_json,status,policy_version,stage_profile_json,cache_status,created_at) VALUES(?,?,?,?,?,?,?,'running',?,?,?,?)", (task_id, phase, round_no, client.s.llm_provider, client.s.llm_model, _PROMPT_VERSION, serialized, profile["policy_version"], canonical_json(profile), "miss", now()))
             run_id = row.lastrowid
         try:
             output = client.propose(phase, inputs)
@@ -91,10 +92,10 @@ class Pipeline:
                 report_groups(output, inputs["ocr"]["pages"])
         except LLMError as exc:
             with self.repo.connection() as c:
-                c.execute("UPDATE ai_runs SET status='failed',error_json=? WHERE id=?", (canonical_json({"code": exc.code, "message": str(exc)}), run_id))
+                c.execute("UPDATE ai_runs SET status='failed',error_json=?,request_json=?,usage_json=?,elapsed_ms=?,finish_reason=?,endpoint_version=? WHERE id=?", (canonical_json({"code": exc.code, "message": str(exc)}), canonical_json(client.last_request or {}), canonical_json(client.last_usage or {}), client.last_elapsed_ms, client.last_finish_reason, getattr(client, "endpoint_version", None), run_id))
             raise
         with self.repo.connection() as c:
-            c.execute("UPDATE ai_runs SET status='completed',output_json=? WHERE id=?", (canonical_json(output), run_id))
+            c.execute("UPDATE ai_runs SET status='completed',output_json=?,request_json=?,usage_json=?,elapsed_ms=?,finish_reason=?,endpoint_version=? WHERE id=?", (canonical_json(output), canonical_json(client.last_request or {}), canonical_json(client.last_usage or {}), client.last_elapsed_ms, client.last_finish_reason, getattr(client, "endpoint_version", None), run_id))
         self.repo.save_event("ai." + phase + ".completed", {"run_id": run_id, "candidate_count": len(output.get("candidates", [])), "report": inputs.get("report"), "reports": inputs.get("reports"), "usage": client.last_usage}, task_id)
         return output
 
@@ -319,6 +320,11 @@ class Pipeline:
         for candidate in proposal.get("candidates", []):
             definition = fields.get(candidate.get("field_id"))
             if definition:
+                # Keep the model/source assertion separately. ``form_code`` is
+                # the authoritative target field form and must not erase a
+                # conflicting page assignment.
+                if candidate.get("form_code"):
+                    candidate.setdefault("source_form_code", candidate["form_code"])
                 if candidate.get("form_code") and candidate["form_code"] != definition["form_code"]:
                     candidate["issue_codes"] = list(dict.fromkeys(candidate.get("issue_codes", []) + ["mapping_ambiguous"]))
                 candidate["form_code"] = definition["form_code"]
@@ -548,6 +554,29 @@ class Pipeline:
                 else:
                     candidates.extend(items)
             proposal = {"primary_form_code": None, "candidates": candidates, "issues": list(dict.fromkeys(accumulated["issues"]))}
+            # Source form comes from the persisted page assignment, never from
+            # the field candidate itself. An unresolved assignment is carried
+            # through as None and blocks automatic cross-form use.
+            with self.repo.connection() as c:
+                assignment_rows = c.execute("SELECT page,form_code,form_category,temporal_phase,certainty FROM page_form_assignments WHERE task_id=? AND version=(SELECT MAX(version) FROM page_form_assignments p2 WHERE p2.task_id=page_form_assignments.task_id AND p2.page=page_form_assignments.page)", (task_id,)).fetchall()
+                examination_rows = c.execute("SELECT id,examination_key,form_code,status FROM examinations WHERE task_id=?", (task_id,)).fetchall()
+                image_rows = c.execute("SELECT id,page FROM task_images WHERE task_id=?", (task_id,)).fetchall()
+            assignments = {row["page"]: dict(row) for row in assignment_rows}
+            image_ids = {row["page"]: row["id"] for row in image_rows}
+            examinations = [dict(row) for row in examination_rows if str(row["examination_key"]).startswith(str(group.get("id")) + "|")]
+            for candidate in proposal["candidates"]:
+                assignment = assignments.get(candidate.get("source_page"))
+                if assignment:
+                    candidate["image_id"] = image_ids.get(candidate.get("source_page"))
+                    candidate["source_form_code"] = assignment.get("form_code")
+                    candidate["source_form_category"] = assignment.get("form_category")
+                    candidate["source_temporal_phase"] = assignment.get("temporal_phase")
+                    if assignment.get("certainty") != "determined":
+                        candidate.setdefault("issue_codes", []).append("page_form_unresolved")
+                    matching_exam = next((item for item in examinations if item.get("form_code") in {None, assignment.get("form_code")} ), None)
+                    if matching_exam:
+                        candidate["examination_id"] = matching_exam["id"]
+            problems.extend(self.review_cross_form_candidates(task_id, client, proposal["candidates"]))
             forms = list(dict.fromkeys(x.get("form_code") for x in proposal["candidates"] if x.get("form_code")))
             if len(forms) == 1:
                 proposal["primary_form_code"] = forms[0]
@@ -565,6 +594,114 @@ class Pipeline:
         final, conflicts = reconcile_reports(fields, results)
         self.update(task_id, "ai_suggesting", "ai_suggesting", ai_status="completed")
         return final, problems + conflicts
+
+    def match_page_forms(self, task_id, client, snapshot, pages):
+        """Assign every frozen page to the live CRF before extraction.
+
+        A one-form CRF is deterministic. Multi-form pages use the dedicated
+        matching stage and remain unresolved when the model or evidence cannot
+        select exactly one legal form.
+        """
+        from .ai import LLMError
+        forms = self.compact_form_index(snapshot)
+        codes = list(forms)
+        definitions = field_index(snapshot)
+        self.stage(task_id, "page_form_matching", ai_status="running")
+        assignments = []
+        for page in pages:
+            text = page.get("text") or ""
+            assignment = {"form_code": None, "form_name": None, "form_category": None,
+                          "temporal_phase": None, "certainty": "unresolved", "evidence": [],
+                          "excluded_form_codes": [], "reason": ""}
+            if len(codes) == 1:
+                assignment.update({"form_code": codes[0], "form_name": forms[codes[0]].get("name"), "certainty": "determined", "evidence": [text[:240]] if text else []})
+            else:
+                try:
+                    result = self.ai_run(task_id, client, "page_form_matching", page["page"], {
+                        "image_id": str(page.get("image_id") or page["page"]),
+                        "page": page["page"], "ocr_text": text[:12000], "form_index": forms,
+                        "schema": {"version_number": snapshot["version_number"], "snapshot_hash": snapshot["snapshot_hash"]},
+                    })
+                    if result.get("form_code") in forms and result.get("certainty") == "determined":
+                        assignment = result
+                    else:
+                        assignment = {**assignment, **{key: result.get(key) for key in assignment if key in result}, "reason": result.get("reason", "")}
+                except LLMError as exc:
+                    assignment["reason"] = exc.code
+                    self.repo.save_event("page_form_matching.failed", {"page": page["page"], "code": exc.code}, task_id)
+            # Never persist a model-created ID or an invalid confidence state.
+            if assignment.get("form_code") not in forms:
+                assignment["form_code"] = None
+                assignment["form_name"] = None
+                assignment["certainty"] = "unresolved"
+            if assignment.get("form_code") and any(token in text for token in ("术前", "术后", "治疗前", "治疗后", "手术前", "手术后")):
+                try:
+                    temporal = self.ai_run(task_id, client, "temporal_matching", page["page"], {"page": page["page"], "ocr_text": text[:12000], "form_code": assignment["form_code"], "evidence": assignment.get("evidence", [])})
+                    if temporal.get("certain") and temporal.get("temporal_phase") in {"before", "after"}:
+                        assignment["temporal_phase"] = temporal["temporal_phase"]
+                        assignment["evidence"] = list(dict.fromkeys(list(assignment.get("evidence", [])) + list(temporal.get("evidence", []))))
+                    elif temporal.get("temporal_phase") == "unknown":
+                        assignment["temporal_phase"] = None
+                except LLMError:
+                    assignment["temporal_phase"] = None
+            self.repo.save_page_assignment(task_id, page["page"], assignment, snapshot_hash=snapshot.get("snapshot_hash"))
+            assignments.append(assignment)
+        self.update(task_id, "page_form_matching", "page_form_matching", ai_status="completed")
+        self.repo.save_event("page_form_matching.completed", {"page_count": len(assignments), "unresolved": sum(x.get("certainty") == "unresolved" for x in assignments)}, task_id)
+        return assignments
+
+    def persist_examinations(self, task_id, groups, assignments):
+        """Create stable, conservative examination instances for each report."""
+        by_page = {item.get("page"): item for item in assignments}
+        output = []
+        for group in groups:
+            pages = group.get("pages", [])
+            forms = sorted({by_page.get(page, {}).get("form_code") for page in pages if by_page.get(page, {}).get("form_code")})
+            if not forms:
+                forms = [None]
+            for form_code in forms:
+                key = f"{group.get('id')}|{form_code or 'unresolved'}"
+                examination = {"form_code": form_code, "examination_key": key, "status": "determined" if form_code else "unresolved", "evidence": {"pages": pages, "report_id": group.get("id")}}
+                examination_id = self.repo.save_examination(task_id, examination)
+                examination["id"] = examination_id
+                output.append(examination)
+        return output
+
+    def review_cross_form_candidates(self, task_id, client, candidates):
+        """Run the dedicated reviewer only for explicitly eligible candidates."""
+        from .decisions import EXAMINATION_CATEGORIES
+        eligible = []
+        blocked = []
+        for index, candidate in enumerate(candidates):
+            candidate_id = str(candidate.get("candidate_id") or f"candidate-{index + 1}")
+            candidate["candidate_id"] = candidate_id
+            source = candidate.get("source_form_code")
+            target = candidate.get("form_code")
+            if not source or not target or source == target:
+                continue
+            source_category = str(candidate.get("source_form_category") or "").lower()
+            target_category = str(candidate.get("target_form_category") or "").lower()
+            if source_category in EXAMINATION_CATEGORIES or target_category in EXAMINATION_CATEGORIES or candidate.get("source_temporal_phase") or candidate.get("temporal_phase"):
+                blocked.append({"code": "cross_form_forbidden", "candidate": candidate, "write_blocked": True})
+                continue
+            eligible.append(candidate)
+        for offset in range(0, len(eligible), 8):
+            batch = eligible[offset:offset + 8]
+            input_payload = {"target_field": {"field_id": batch[0].get("field_id") if batch else None}, "candidates": batch}
+            try:
+                output = self.ai_run(task_id, client, "cross_form_review", offset // 8, input_payload)
+            except LLMError as exc:
+                blocked.extend({"code": exc.code, "candidate": item, "write_blocked": True} for item in batch)
+                continue
+            allowed_ids = set(output.get("candidate_ids", [])) if output.get("decision") == "allow" and output.get("evidence_ids") else set()
+            self.repo.save_cross_form_review(task_id, str(input_payload["target_field"].get("field_id")), [item.get("candidate_id") for item in batch], input_payload, output, output.get("decision", "review"), getattr(client.s, "llm_policy_version", "qwen4-stages-v1"))
+            for item in batch:
+                if output.get("decision") == "allow" and item["candidate_id"] in allowed_ids:
+                    item["cross_form_review_decision"] = "allow"
+                    item["cross_form_review_candidate_id"] = item["candidate_id"]
+                else:
+                    blocked.append({"code": "cross_form_review_required", "candidate": item, "write_blocked": False})
+        return blocked
 
     def current_occurrences(self, task_id, allow_unverified=False):
         with self.repo.connection() as c:
@@ -638,6 +775,7 @@ class Pipeline:
                 if item.get("field_id") and row["final_value_json"] is not None:
                     known[candidate_key(item)] = {**item, "final_value": json.loads(row["final_value_json"])}
         self.repo.save_event("write.planned", {"batch_count": len(batches), "candidate_count": len(final)}, task_id)
+        self.stage(task_id, "planning_write", write_status="planned", verify_status="pending")
         written, completed = [], 0
         try:
             for number, batch in enumerate(batches, 1):
@@ -695,11 +833,17 @@ class Pipeline:
         fields = field_index(snapshot)
         task = self.task(task_id)
         normalized = []
+        with self.repo.connection() as c:
+            blocked_pages = {row[0] for row in c.execute("SELECT source_page FROM review_issues WHERE task_id=? AND issue_code='ocr_table_alignment_uncertain' AND status='open'", (task_id,)).fetchall() if row[0] is not None}
         def mark_skipped(item):
             with self.repo.connection() as c:
                 c.execute("UPDATE field_candidates SET decision='skipped' WHERE task_id=? AND field_id=? AND report_id=? AND decision IN ('validated','unverified')",
                           (task_id, item.get("field_id"), item.get("report_id") or ""))
         for item in final:
+            if item.get("source_page") in blocked_pages and operator in {"auto", "retry"}:
+                self.issue(task_id, "ocr_table_alignment_uncertain", {"field_id": item.get("field_id"), "candidate": item, "write_blocked": True, "message": "来源图片表格结构待复核，候选未进入写入"})
+                mark_skipped(item)
+                continue
             if is_null_value(item.get("final_value")):
                 self.issue(task_id, "value_empty", {"field_id": item.get("field_id"), "candidate": item, "write_skipped": True, "message": "最终候选值为 null，该候选已跳过，不录入"})
                 mark_skipped(item)
@@ -717,6 +861,26 @@ class Pipeline:
                 continue
             normalized.append({**item, "final_value": value, "repeat_group": definition.get("repeat_group")})
         occurrences = self.current_occurrences(task_id, allow_unverified=operator != "auto")
+        protected = []
+        writable = []
+        for item in normalized:
+            definition = fields[item["field_id"]]
+            source_form = item.get("source_form_code") if "source_form_code" in item else definition.get("form_code")
+            if "source_form_code" in item and source_form != definition.get("form_code") and item.get("cross_form_review_decision") != "allow":
+                self.issue(task_id, "cross_form_forbidden", {"field_id": item["field_id"], "candidate": item, "write_blocked": True, "message": "来源子表单与目标字段不一致，写入前复验拦截"})
+                continue
+            current_value = self.candidate_actual(fields, item, current, occurrences)
+            if operator in {"auto", "retry"} and not item.get("repeat_group") and current_value not in (None, "", [], {}) and not same_value(definition, item["final_value"], current_value):
+                self.issue(task_id, "existing_nonempty_protected", {"field_id": item["field_id"], "candidate": item, "original": current_value, "proposed_value": item["final_value"], "write_blocked": True, "message": "已有非空值受到保护，写入前复验拦截"})
+                continue
+            if operator in {"auto", "retry"} and item.get("repeat_group") and current_value not in (None, "", [], {}) and not same_value(definition, item["final_value"], current_value):
+                protected.append(item)
+                self.issue(task_id, "existing_nonempty_protected", {"field_id": item["field_id"], "candidate": item, "original": current_value, "proposed_value": item["final_value"], "write_blocked": True, "message": "重复记录已有非空值，自动流程不会覆盖"})
+                continue
+            writable.append(item)
+        normalized = writable
+        if not normalized and protected:
+            raise AdapterError("write_validation_blocked", "已有非空重复字段受到保护，未执行写入")
         final = [item for item in normalized if not item["repeat_group"]]
         rows = {}
         for item in normalized:
@@ -777,8 +941,9 @@ class Pipeline:
         if (latest["snapshot_hash"], latest["version_number"], latest.get("form_id")) != (snapshot["snapshot_hash"], snapshot["version_number"], snapshot.get("form_id")):
             raise AdapterError("schema_changed", "写入前 CRF 版本或结构已改变，请重新判断")
         stamp = now()
+        old_values = {key: current.get("values", {}).get(key) for key in changes if key in current.get("values", {})}
         with self.repo.connection() as c:
-            batch = c.execute("INSERT INTO write_batches(task_id,payload_json,occurrences_json,candidates_json,case_status_before,status,created_at,updated_at) VALUES(?,?,?,?,?,'prepared',?,?)", (task_id, canonical_json(changes), canonical_json(positions), canonical_json(final), str(current["case_status"]), stamp, stamp)).lastrowid
+            batch = c.execute("INSERT INTO write_batches(task_id,payload_json,occurrences_json,candidates_json,old_values_json,case_status_before,status,created_at,updated_at) VALUES(?,?,?,?,?,?,'prepared',?,?)", (task_id, canonical_json(changes), canonical_json(positions), canonical_json(final), canonical_json(old_values), str(current["case_status"]), stamp, stamp)).lastrowid
             for item in final:
                 c.execute("""INSERT INTO field_candidates(task_id,field_id,report_id,form_code,field_label,proposal_json,final_value_json,normalized_value,confidence,source_page,source_text,decision)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,'validated') ON CONFLICT(task_id,field_id,report_id) DO UPDATE SET form_code=excluded.form_code,field_label=excluded.field_label,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,normalized_value=excluded.normalized_value,decision='validated',actual_value_json=NULL""",
@@ -911,16 +1076,38 @@ class Pipeline:
             for path, page in rendered:
                 try:
                     result = OCRAdapter(self.s).extract(path)
-                    pages.append({"page": page, "text": result["text"], "provider": result.get("model"), "details": result.get("pages", [])})
+                    pages.append({"page": page, "text": result["text"], "provider": result.get("model"), "details": result.get("pages", []), "structured": result.get("structured", {})})
+                    if (result.get("structured") or {}).get("quality", {}).get("status") == "uncertain":
+                        self.issue(task_id, "ocr_table_alignment_uncertain", {"page": page, "quality": result["structured"].get("quality"), "write_blocked": True, "message": "OCR 表格行列结构待复核"})
                 except AdapterError as exc:
                     self.issue(task_id, exc.code, {"page": page, "message": str(exc)}, severity="error")
         text = "\n".join(page["text"] for page in pages)
         with self.repo.connection() as c:
-            c.execute("INSERT INTO ocr_results(task_id,model,text,pages_json,created_at) VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET model=excluded.model,text=excluded.text,pages_json=excluded.pages_json,created_at=excluded.created_at", (task_id, "configured-ocr", text, canonical_json(pages), now()))
+            c.execute("INSERT INTO ocr_results(task_id,model,text,pages_json,structured_json,input_fingerprint,ocr_version,quality_status,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET model=excluded.model,text=excluded.text,pages_json=excluded.pages_json,structured_json=excluded.structured_json,input_fingerprint=excluded.input_fingerprint,ocr_version=ocr_results.ocr_version+1,created_at=excluded.created_at", (task_id, "configured-ocr", text, canonical_json(pages), canonical_json({str(p["page"]): p.get("structured", {}) for p in pages}), digest(pages), 1, "unreviewed", now()))
+        for page in pages:
+            self.repo.save_ocr_version(task_id, page["page"], page.get("structured", {}), provider=page.get("provider"), model=page.get("provider"), input_fingerprint=digest({"page": page["page"], "text": page.get("text", "")}))
         if not text.strip():
             raise AdapterError("ocr_empty", "OCR 未获得有效文本")
         self.update(task_id, "needs_review", "ocr_completed", error_code=None, error_message=None, ai_status="queued")
         self.repo.save_event("ocr.retry.completed", {"page_count": len(pages)}, task_id)
+
+    def retry_ocr_layout(self, task_id, task, page_number: int, region: dict | None = None):
+        """Retry one known table-layout problem and preserve both versions."""
+        from .ai import LLMClient, LLMError
+        client = LLMClient(self.s)
+        with self.render_task(task) as rendered:
+            target = next(((path, page) for path, page in rendered if page == page_number), None)
+        if not target:
+            raise AdapterError("page_not_found", "指定图片页不存在")
+        path, page = target
+        try:
+            result = client.complete_json(system="仅重识别给定表格局部，保留表头和行列关系，不补造不可读字符。返回 text 和 structured。", user={"page": page, "region": region or {}, "retry": "ocr_layout_retry"}, phase="ocr_layout_retry", image_path=path)
+        except LLMError as exc:
+            raise AdapterError(exc.code, str(exc)) from exc
+        payload = {"page": page, "text": result.get("text", ""), "structured": result.get("structured", {}), "region": region or {}, "model": self.s.llm_model}
+        self.repo.save_ocr_version(task_id, page, payload, provider=self.s.ocr_provider, model=self.s.llm_model, input_fingerprint=digest({"path": str(path), "region": region or {}}), quality_status="layout_retry")
+        self.repo.save_event("ocr.layout_retry.completed", {"page": page, "region": region or {}, "run": client.last_request}, task_id)
+        return payload
 
     def retry_write(self, task_id, task):
         if not task.get("case_id"):
@@ -965,14 +1152,29 @@ class Pipeline:
         task = self.task(task_id)
         try:
             analyze_only = getattr(self.s, "execution_mode", "write") == "analyze"
+            if mode == "write" and analyze_only:
+                raise AdapterError("analyze_mode_write_blocked", "analyze 模式禁止重试病例写入")
+            # Mode-specific retries do not need to mutate or snapshot the
+            # repository. Keeping this fast path also makes the safety guard
+            # effective when a caller supplies a lightweight test repository.
             if mode == "ocr":
                 self.retry_ocr(task_id, task)
                 return
             if mode == "write":
-                if analyze_only:
-                    raise AdapterError("analyze_mode_write_blocked", "analyze 模式禁止重试病例写入")
                 self.retry_write(task_id, task)
                 return
+            # Freeze the policy once per task. Later config edits cannot alter
+            # an analysis or its eventual write authorization.
+            from .ai import LLM_POLICY_VERSION, STAGE_PROFILES, stage_profile
+            policy_snapshot = {
+                "pipeline_version": "record-import-v1",
+                "execution_mode": "analyze" if analyze_only else "write",
+                "llm_policy_version": getattr(self.s, "llm_policy_version", LLM_POLICY_VERSION),
+                "llm_unknown_phase_thinking": False,
+                "llm_stage_profiles": {phase: stage_profile(phase, (getattr(self.s, "llm_stage_profiles", None) or {}).get(phase)) for phase in STAGE_PROFILES},
+            }
+            with self.repo.connection() as c:
+                c.execute("UPDATE tasks SET policy_snapshot_json=?,processing_mode=? WHERE id=?", (canonical_json(policy_snapshot), "analyze" if analyze_only else "write", task_id))
             self.current_occurrences(task_id)
             if mode not in {"full", "matching"}:
                 raise AdapterError("retry_mode_invalid", "未知重试方式")
@@ -1029,19 +1231,44 @@ class Pipeline:
                         self.stage(task_id, "ocr_running")
                         try:
                             result = OCRAdapter(self.s).extract(path)
-                            pages.append({"page": page, "text": result["text"], "provider": result.get("model"), "details": result.get("pages", [])})
+                            pages.append({"page": page, "text": result["text"], "provider": result.get("model"), "details": result.get("pages", []), "structured": result.get("structured", {})})
+                            if (result.get("structured") or {}).get("quality", {}).get("status") == "uncertain":
+                                self.issue(task_id, "ocr_table_alignment_uncertain", {"page": page, "quality": result["structured"].get("quality"), "write_blocked": True, "message": "OCR 表格行列结构待复核"})
                         except AdapterError as exc:
                             self.issue(task_id, exc.code, {"page": page, "message": str(exc)}, severity="error")
                 ocr = {"pages": pages, "text": "\n".join(p["text"] for p in pages)}
                 with self.repo.connection() as c:
-                    c.execute("INSERT INTO ocr_results(task_id,model,text,pages_json,created_at) VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET model=excluded.model,text=excluded.text,pages_json=excluded.pages_json,created_at=excluded.created_at", (task_id, "configured-ocr", ocr["text"], canonical_json(pages), now()))
+                    c.execute("INSERT INTO ocr_results(task_id,model,text,pages_json,structured_json,input_fingerprint,ocr_version,quality_status,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET model=excluded.model,text=excluded.text,pages_json=excluded.pages_json,structured_json=excluded.structured_json,input_fingerprint=excluded.input_fingerprint,ocr_version=ocr_results.ocr_version+1,created_at=excluded.created_at", (task_id, "configured-ocr", ocr["text"], canonical_json(pages), canonical_json({str(p["page"]): p.get("structured", {}) for p in pages}), digest(pages), 1, "unreviewed", now()))
+                for page in pages:
+                    self.repo.save_ocr_version(task_id, page["page"], page.get("structured", {}), provider=page.get("provider"), model=page.get("provider"), input_fingerprint=digest({"page": page["page"], "text": page.get("text", "")}))
                 self.update(task_id, "ocr_running", "ocr_running", image_status="stored" if images else "failed")
             if not ocr["text"].strip():
                 raise AdapterError("ocr_empty", "OCR 未获得有效文本，原图对象已保留")
             self.stage(task_id, "schema_loading")
             snapshot = self.business.crf_snapshot(project)
             self.store_snapshot(task_id, snapshot)
+            # Materialize one assignment record per frozen image before field
+            # extraction. A single-form CRF can be assigned deterministically.
+            # Multi-form pages remain explicitly unresolved until the matching
+            # stage produces evidence, so later candidates cannot invent a
+            # source form.
+            from .crf import normalize_fields
+            form_codes = list(dict.fromkeys(field.get("form_code") for field in normalize_fields(snapshot) if field.get("form_code")))
+            with self.repo.connection() as c:
+                existing_pages = {row[0] for row in c.execute("SELECT page FROM page_form_assignments WHERE task_id=?", (task_id,)).fetchall()}
+            for page in pages:
+                if page["page"] in existing_pages:
+                    continue
+                assignment = {
+                    "form_code": form_codes[0] if len(form_codes) == 1 else None,
+                    "form_name": form_codes[0] if len(form_codes) == 1 else None,
+                    "certainty": "determined" if len(form_codes) == 1 else "unresolved",
+                    "evidence": {"source_page": page["page"], "source_text": (page.get("text") or "")[:500]},
+                }
+                if hasattr(self.repo, "save_page_assignment"):
+                    self.repo.save_page_assignment(task_id, page["page"], assignment, snapshot_hash=snapshot.get("snapshot_hash"))
             client = LLMClient(self.s)
+            assignments = self.match_page_forms(task_id, client, snapshot, pages)
             for evaluation in range(2):
                 # Record once per matching attempt, not for each report/batch
                 # or a re-evaluation caused by a changed CRF.
@@ -1061,6 +1288,8 @@ class Pipeline:
                 with self.repo.connection() as c:
                     c.execute("UPDATE tasks SET report_groups_json=? WHERE id=?", (canonical_json(groups), task_id))
                 self.repo.save_event("reports.grouped", {"count": len(groups), "groups": groups}, task_id)
+                examinations = self.persist_examinations(task_id, groups, assignments)
+                self.repo.save_event("examinations.grouped", {"count": len(examinations)}, task_id)
                 final, problems = self.evaluate_reports(task_id, client, snapshot, current, pages, groups)
                 latest = self.business.crf_snapshot(project)
                 if (latest["snapshot_hash"], latest["version_number"], latest.get("form_id")) == (snapshot["snapshot_hash"], snapshot["version_number"], snapshot.get("form_id")):
@@ -1078,6 +1307,8 @@ class Pipeline:
                 c.execute("DELETE FROM field_candidates WHERE task_id=?", (task_id,))
                 for item in final:
                     c.execute("INSERT INTO field_candidates(task_id,field_id,field_label,raw_value,normalized_value,confidence,source_page,source_text,form_code,proposal_json,final_value_json,decision,report_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,'validated',?) ON CONFLICT(task_id,field_id,report_id) DO UPDATE SET field_label=excluded.field_label,raw_value=excluded.raw_value,normalized_value=excluded.normalized_value,confidence=excluded.confidence,source_page=excluded.source_page,source_text=excluded.source_text,form_code=excluded.form_code,proposal_json=excluded.proposal_json,final_value_json=excluded.final_value_json,decision=excluded.decision", (task_id, item["field_id"], item["field_label"], canonical_json(item.get("raw_value")), canonical_json(item["final_value"]), item["confidence"], item.get("source_page"), item.get("source_text"), item["form_code"], canonical_json(item), canonical_json(item["final_value"]), item.get("report_id") or ""))
+                    candidate_id = c.execute("SELECT id FROM field_candidates WHERE task_id=? AND field_id=? AND report_id=?", (task_id, item["field_id"], item.get("report_id") or "")).fetchone()[0]
+                    c.execute("INSERT INTO candidate_evidence(candidate_id,task_id,image_id,cell_id,source_form_code,examination_id,raw_text,normalized_value_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (candidate_id, task_id, item.get("image_id"), item.get("cell_id"), item.get("source_form_code"), item.get("examination_id"), item.get("source_text"), canonical_json(item.get("final_value")), now()))
             # Only confirmed candidates justify form links; never use project code.
             linked_pages = {}
             for image in ([] if analyze_only else images):

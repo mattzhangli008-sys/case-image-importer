@@ -121,6 +121,24 @@ class Scanner:
                             row = c.execute("SELECT id FROM files WHERE path=?", (str(member),)).fetchone()
                             if row:
                                 c.execute("INSERT OR IGNORE INTO report_members(task_id,file_id,page) VALUES(?,?,?)", (task_id, row["id"], page_number))
+                    # Every task gets an explicit pre-OCR directory freeze,
+                    # including a one-file directory and a standalone PDF.
+                    # This makes the single-image path obey the same identity
+                    # and late-arrival rules as a multi-page report.
+                    for source_path in sorted(path for path in patient_files if path.is_file() and path.parent == directory and path.suffix.lower() in SUPPORTED):
+                        file_row = c.execute("SELECT id,sha256 FROM files WHERE path=?", (str(source_path),)).fetchone()
+                        task_row = c.execute("SELECT id FROM tasks WHERE file_id=?", (file_row["id"],)).fetchone() if file_row else None
+                        if not task_row:
+                            continue
+                        task_id = int(task_row["id"])
+                        if not c.execute("SELECT 1 FROM source_reports WHERE task_id=?", (task_id,)).fetchone():
+                            member_rows = c.execute("SELECT m.file_id,m.page,f.sha256 FROM report_members m JOIN files f ON f.id=m.file_id WHERE m.task_id=? ORDER BY m.page", (task_id,)).fetchall()
+                            if not member_rows:
+                                c.execute("INSERT OR IGNORE INTO report_members(task_id,file_id,page) VALUES(?,?,1)", (task_id, file_row["id"]))
+                                member_rows = [(file_row["id"], 1, file_row["sha256"])]
+                            freeze_hash = hashlib.sha256("|".join(f"{row[0]}:{row[2] or ''}" for row in member_rows).encode()).hexdigest()
+                            predecessor = c.execute("SELECT id FROM source_reports WHERE directory_path=? ORDER BY id DESC LIMIT 1", (str(directory),)).fetchone()
+                            c.execute("INSERT INTO source_reports(task_id,directory_path,freeze_hash,status,predecessor_id,created_at) VALUES(?,?,?,'frozen',?,?)", (task_id, str(directory), freeze_hash, predecessor[0] if predecessor else None, now()))
             if full:
                 # Keep history, but expose deleted source files as an actionable task error.
                 for row in c.execute("SELECT * FROM files").fetchall():

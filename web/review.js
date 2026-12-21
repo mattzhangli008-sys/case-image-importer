@@ -1,6 +1,6 @@
 // Phase D workbench. Values are always submitted to the controlled resolve API.
 const jsonText = value => JSON.stringify(value, null, 2) ?? '';
-const activeTaskStatuses = new Set(['discovered','queued','matching','case_snapshot','schema_loading','image_uploading','ocr_running','ai_suggesting','dispute_review','validating','importing','verifying']);
+const activeTaskStatuses = new Set(['discovered','queued','matching','case_snapshot','schema_loading','image_uploading','ocr_running','ocr_transcribe','structured','page_form_matching','temporal_matching','examination_grouping','extract_fields','cross_form_review','planning_write','ai_suggesting','dispute_review','validating','importing','verifying']);
 function taskReportGroups(task) {
   try { return JSON.parse(task.report_groups_json || '[]'); } catch (_) { return []; }
 }
@@ -75,14 +75,15 @@ openTask = async function(id) {
   const fields = task.field_definitions || [];
   panel.innerHTML = `<div class="toolbar" style="margin-bottom:12px"><a class="button" style="text-decoration:none;font-size:14px" href="/api/tasks/${id}/log.txt" download>log导出</a><span class="hint" style="margin:0">导出当前任务截至此刻的完整日志（TXT），含患者信息，请妥善保管。</span></div><div id="reportProgress" class="drawer-status" role="status" aria-live="polite"></div><div class="drawer-status">CRF ${esc(task.schema_version || '--')}<br><small style="overflow-wrap:anywhere">${esc(task.schema_hash || '')}</small><p>图片：${esc(task.image_status || '--')} / AI：${esc(task.ai_status || '--')} / 保存：${esc(task.write_status || '--')} / 回读：${esc(task.verify_status || '--')}</p></div>
     <p><a href="/api/tasks/${id}/file" target="_blank" rel="noopener">查看原图 / PDF</a></p>
-    <details><summary>图片证据与表单关联（${(task.images||[]).length} 页）</summary>${(task.images||[]).map(x=>`<p>第 ${x.page} 页 · ${esc(x.status)} · ${esc(x.metadata.file_key)}<br>表单：${esc(x.form_codes.join(', ')||'对象已保存，表单关联待确认')}</p>`).join('')}</details>
+    <details><summary>图片证据与表单关联（${(task.report_members||[]).length} 页）</summary>${(task.page_form_assignments||[]).map(x=>`<p>第 ${x.page} 页 · ${esc(x.certainty)} · 表单：${esc(x.form_code||'待核')} · 阶段：${esc(x.temporal_phase||'未确定')}<br>证据：${esc(jsonText(x.evidence))}</p>`).join('') || '<p class="hint">尚无图片归属记录。</p>'}<p>检查实例：${(task.examinations||[]).map(x=>esc(`${x.form_code||'待核'} / ${x.status}`)).join('，')||'待建立'}</p></details>
     <details><summary>写入批次记录</summary><div id="writeBatchHistory"></div></details>
     <h4>字段建议与实际保存值</h4>${(task.fields||[]).map(x=>{
       const p=JSON.parse(x.proposal_json||'{}'); const d=fields.find(f=>f.field_id===x.field_id);
       return `<details><summary>${esc((d?.form_path||[x.form_code,x.field_label]).join(' / '))} · ${esc(x.decision)}</summary><p>${esc(x.field_id)} · 第 ${esc(x.source_page)} 页 · 置信度 ${Math.round((x.confidence||0)*100)}%</p><pre>${esc(x.source_text)}</pre><p>原值：${esc(jsonText(p.current_value))}</p><p>最终建议：${esc(x.final_value_json)}</p><p>实际回读：${esc(x.actual_value_json??'尚未回读')}</p><p>${esc(p.reason||'')}</p></details>`;
     }).join('')||'<p class="hint">没有通过校验的字段；查看下方问题和 OCR。</p>'}
     <h4>待处理问题</h4>${(task.issues||[]).map(x=>`<details><summary>${esc(x.issue_code)} · ${esc(x.status)} ${x.payload?.resolved_by_rule?'· 已按规则采用，仍需查看':''}</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(jsonText(x.payload))}</pre>${x.status==='open'?`<div class="toolbar"><button class="button" onclick="editIssue(${x.id})">选择字段并修正</button>${x.payload?.resolved_by_rule?`<button class="button" onclick="actIssue(${x.id},'acknowledge')">确认结论并关闭提示</button>`:''}${['attachment_failed','mapping_ambiguous'].includes(x.issue_code)?`<button class="button" onclick="linkIssue(${x.id})">选择子表单关联图片</button>`:''}</div><div id="edit_${x.id}"></div>`:''}</details>`).join('')||'<p class="hint">暂无遗留问题。</p>'}
-    <details><summary>AI 调用记录（按报告）</summary><p class="hint">每次调用只匹配一份报告及其续页；超大表单在本报告内按完整字段分阶段处理。completed 表示本次调用完成，任务是否结束以任务状态和回读核验为准。</p><div id="aiRunHistory"></div></details>`;
+    <details><summary>AI 调用记录（按报告）</summary><p class="hint">阶段策略、思考强度、温度、预算、实际用量和完成原因保存在调用记录中。completed 表示本次调用完成，任务是否结束以任务状态和回读核验为准。</p><div id="aiRunHistory"></div></details>
+    <details><summary>策略快照</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(jsonText(task.policy_snapshot_json ? JSON.parse(task.policy_snapshot_json) : {}))}</pre></details>`;
   renderAIProgress(task);
 };
 

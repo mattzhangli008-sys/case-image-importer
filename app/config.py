@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -43,6 +44,10 @@ class Settings:
     llm_timeout_sec: int = 600
     llm_context_length: int = 262144
     llm_enable_thinking: bool = False
+    # Per-request stage policy.  It is frozen into a task at execution time.
+    llm_unknown_phase_thinking: bool = False
+    llm_policy_version: str = "qwen4-stages-v1"
+    llm_stage_profiles: dict = None
     execution_mode: str = "write"
     ocr_provider: str = "legacy"
     attachment_endpoint: str = ""
@@ -56,6 +61,17 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        stage_profiles = None
+        raw_profiles = os.getenv("IMPORT_LLM_STAGE_PROFILES", "").strip()
+        if raw_profiles:
+            try:
+                parsed = json.loads(raw_profiles)
+                if isinstance(parsed, dict):
+                    stage_profiles = parsed
+            except json.JSONDecodeError:
+                # Invalid optional policy is rejected by the normal config API
+                # when explicitly supplied, while startup remains diagnosable.
+                stage_profiles = None
         return cls(
             root_path=os.getenv("IMPORT_ROOT", cls.root_path),
             db_path=os.getenv("IMPORT_DB", cls.db_path),
@@ -79,6 +95,9 @@ class Settings:
             llm_timeout_sec=int(os.getenv("IMPORT_LLM_TIMEOUT_SEC", cls.llm_timeout_sec)),
             llm_context_length=int(os.getenv("IMPORT_LLM_CONTEXT_LENGTH", cls.llm_context_length)),
             llm_enable_thinking=_bool(os.getenv("IMPORT_LLM_ENABLE_THINKING"), cls.llm_enable_thinking),
+            llm_unknown_phase_thinking=_bool(os.getenv("IMPORT_LLM_UNKNOWN_PHASE_THINKING"), cls.llm_unknown_phase_thinking),
+            llm_policy_version=os.getenv("IMPORT_LLM_POLICY_VERSION", cls.llm_policy_version),
+            llm_stage_profiles=stage_profiles,
             execution_mode=os.getenv("IMPORT_EXECUTION_MODE", cls.execution_mode),
             ocr_provider=os.getenv("IMPORT_OCR_PROVIDER", cls.ocr_provider),
             attachment_endpoint=os.getenv("ATTACHMENT_ENDPOINT", cls.attachment_endpoint),
@@ -93,6 +112,10 @@ class Settings:
 
     def public(self) -> dict:
         value = asdict(self)
+        from .ai import STAGE_PROFILES, stage_profile
+        configured = self.llm_stage_profiles or {}
+        value["llm_stage_profiles"] = {phase: stage_profile(phase, configured.get(phase)) for phase in STAGE_PROFILES}
+        value["llm_stage_profiles_configured"] = bool(configured)
         value.pop("auth_token", None)
         value.pop("auth_uid", None)
         value["auth_password_configured"] = bool(self.auth_password)
@@ -129,8 +152,17 @@ class Settings:
                     value = min(5, value)
             elif key == "confidence_threshold":
                 value = min(1.0, max(0.0, float(value)))
-            elif key in {"fill_empty_only", "replace_existing", "move_after_success", "llm_enable_thinking"}:
+            elif key in {"fill_empty_only", "replace_existing", "move_after_success", "llm_enable_thinking", "llm_unknown_phase_thinking"}:
                 value = _bool(value, False)
+            elif key == "llm_stage_profiles":
+                if isinstance(value, str):
+                    try:
+                        value = json.loads(value)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError("llm_stage_profiles 必须是有效 JSON") from exc
+                if value is not None and not isinstance(value, dict):
+                    raise ValueError("llm_stage_profiles 必须是对象")
+                value = dict(value or {})
             setattr(self, key, value)
         if self.execution_mode not in {"analyze", "write"}:
             raise ValueError("execution_mode 只能是 analyze 或 write")
@@ -146,6 +178,20 @@ class Settings:
             raise ValueError("LLM Base URL 必须是无凭据/查询参数的 HTTP(S) 地址")
         if not 1 <= self.llm_dispute_rounds <= 3 or not 5 <= self.llm_timeout_sec <= 3600:
             raise ValueError("复核轮数范围 1–3，超时范围 5–3600 秒")
+        if not isinstance(self.llm_policy_version, str) or not self.llm_policy_version.strip():
+            raise ValueError("llm_policy_version 不能为空")
+        if self.llm_stage_profiles is not None:
+            from .ai import STAGE_PROFILES
+            unknown = set(self.llm_stage_profiles) - set(STAGE_PROFILES)
+            if unknown:
+                raise ValueError("未知 LLM 阶段: " + ", ".join(sorted(unknown)))
+            for phase, profile in self.llm_stage_profiles.items():
+                if not isinstance(profile, dict):
+                    raise ValueError(f"{phase} 阶段配置必须是对象")
+                if "temperature" in profile and not 0 <= float(profile["temperature"]) <= 2:
+                    raise ValueError(f"{phase} 温度范围 0–2")
+                if "thinking_budget_tokens" in profile and int(profile["thinking_budget_tokens"]) < 0:
+                    raise ValueError(f"{phase} 推理预算不能为负数")
         if not 4096 <= self.llm_context_length <= 1048576:
             raise ValueError("LLM 上下文长度范围 4096–1048576")
         self.root_path = str(Path(self.root_path).expanduser().resolve())

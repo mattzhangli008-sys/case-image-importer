@@ -999,13 +999,23 @@ class OCRAdapter:
             from .ai import LLMClient, LLMError
             try:
                 result = LLMClient(self.s).complete_json(
-                    system="忠实转录图片可见内容，保留换行，不猜测模糊文字。只返回 JSON 对象，包含 text 字符串。",
+                    system="忠实转录图片可见内容，保留换行、表格表头和行列关系，不猜测模糊文字。不可识别处使用 [UNREADABLE]。只返回 JSON 对象，包含 text 字符串和 structured 对象。structured 可包含 blocks、tables、metadata，原文单元格保留 cell_id、row、column、header_refs、readable。",
                     user={"task":"ocr_transcribe", "image_id":path.name},
                     phase="ocr_transcribe", image_path=path)
                 text = result.get("text")
                 if not isinstance(text, str):
                     raise AdapterError("ocr_output_invalid", "Qwen4 OCR 未返回文本字段")
-                return {"model":self.s.llm_model, "text":text, "pages":[{"page":1,"text":text}],
+                structured = result.get("structured") if isinstance(result.get("structured"), dict) else {}
+                # Keep the raw, model-produced evidence separate from the
+                # normalized page text. Missing geometry is explicit and never
+                # synthesized into a coordinate.
+                structured.setdefault("image_id", path.name)
+                structured.setdefault("blocks", [])
+                structured.setdefault("tables", [])
+                structured.setdefault("metadata", {})
+                structured["quality"] = validate_structured_ocr(structured)
+                return {"model":self.s.llm_model, "text":text, "structured":structured,
+                        "pages":[{"page":1,"text":text, "structured":structured}],
                         "elapsed_ms":int((time.perf_counter()-started)*1000)}
             except (LLMError, OSError) as exc:
                 raise AdapterError(getattr(exc,"code","ocr_failed"), "Qwen4 OCR 请求失败") from exc
@@ -1015,10 +1025,47 @@ class OCRAdapter:
                     response = httpx.post(self.s.ocr_api_url + self.s.ocr_endpoint, files={"file": (path.name, stream, "application/octet-stream")}, timeout=300)
                 response.raise_for_status()
                 payload = response.json()
-                return {"model": payload.get("model", "paddleocr"), "text": payload.get("text", ""), "pages": payload.get("pages", []), "elapsed_ms": payload.get("elapsed_ms", int((time.perf_counter() - started) * 1000))}
+                text = payload.get("text", "")
+                pages = payload.get("pages", [])
+                structured = payload.get("structured") if isinstance(payload.get("structured"), dict) else {}
+                structured.setdefault("image_id", path.name)
+                structured.setdefault("blocks", [])
+                structured.setdefault("tables", [])
+                structured.setdefault("metadata", {})
+                structured["quality"] = validate_structured_ocr(structured)
+                return {"model": payload.get("model", "paddleocr"), "text": text, "pages": pages, "structured": structured, "elapsed_ms": payload.get("elapsed_ms", int((time.perf_counter() - started) * 1000))}
             except (OSError, httpx.HTTPError, ValueError) as exc:
                 raise AdapterError("ocr_failed", "OCR 请求失败 (" + type(exc).__name__ + ")") from exc
         raise AdapterError("ocr_not_configured", "未配置 OCR 服务地址")
+
+
+def validate_structured_ocr(structured: dict) -> dict:
+    """Validate model-produced table evidence without repairing its facts."""
+    issues = []
+    cells = []
+    for table in structured.get("tables", []) if isinstance(structured, dict) else []:
+        if not isinstance(table, dict):
+            issues.append("table_invalid")
+            continue
+        table_cells = table.get("cells", [])
+        if not isinstance(table_cells, list):
+            issues.append("table_cells_invalid")
+            continue
+        seen = set()
+        for cell in table_cells:
+            if not isinstance(cell, dict):
+                issues.append("cell_invalid")
+                continue
+            key = (cell.get("row"), cell.get("column"))
+            if key in seen:
+                issues.append("cell_duplicate_position")
+            seen.add(key)
+            if not cell.get("cell_id"):
+                issues.append("cell_id_missing")
+            if not cell.get("readable", True) or cell.get("text") == "[UNREADABLE]":
+                issues.append("cell_unreadable")
+            cells.append(cell)
+    return {"status": "uncertain" if issues else "ok", "issues": sorted(set(issues)), "cell_count": len(cells)}
 
 
 def schema_fields_from_properties(properties: dict | list) -> list[dict]:
