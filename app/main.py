@@ -112,9 +112,12 @@ def task_view(row: dict) -> dict:
         "image_uploading": "上传原图", "ai_suggesting": "AI 建议", "dispute_review": "独立争议复核",
         "validating": "校验字段", "verifying": "回读核验", "needs_review": "需要复核",
         "succeeded_with_issues": "已保存有提示",
+        "analysis_completed": "分析完成（未写入病例）",
         "scanned_no_fields": "扫描成功，无可录入字段",
     }.get(status, status or "未知")
-    if status == "scanned_no_fields":
+    if status == "analysis_completed":
+        row["status_message"] = "分析结果已保存在本地，业务病例写入数为 0"
+    elif status == "scanned_no_fields":
         row["status_message"] = row["status_label"]
     elif status in {"succeeded", "succeeded_with_issues"}:
         row["status_message"] = f"已保存并核验 {row.get('imported_field_count') or 0} 个字段" + ("，有待复核提示" if status == "succeeded_with_issues" else "")
@@ -854,7 +857,7 @@ def list_tasks(status: str | None = None, disease: str | None = None, patient: s
             clauses.append(f"{column} LIKE ?" if column != "t.status" else f"{column}=?")
             params.append(f"%{value}%" if column != "t.status" else value)
     if bucket == "success":
-        clauses.append("t.status IN ('succeeded','succeeded_with_issues')")
+        clauses.append("t.status IN ('succeeded','succeeded_with_issues','analysis_completed')")
     elif bucket == "failed":
         clauses.append("t.status IN ('api_failed','ocr_failed','conflict','disease_unmatched','patient_unmatched')")
     if error_type:
