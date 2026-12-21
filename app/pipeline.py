@@ -961,6 +961,8 @@ class Pipeline:
                 self.retry_ocr(task_id, task)
                 return
             if mode == "write":
+                if analyze_only:
+                    raise AdapterError("analyze_mode_write_blocked", "analyze 模式禁止重试病例写入")
                 self.retry_write(task_id, task)
                 return
             self.current_occurrences(task_id)

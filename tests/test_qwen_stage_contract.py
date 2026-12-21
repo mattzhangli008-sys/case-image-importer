@@ -79,3 +79,15 @@ def test_analysis_mode_never_calls_auto_write():
     with pytest.raises(AdapterError, match="禁止") as error:
         pipeline.save_verified(1, {}, {}, {}, [{"field_id":"x"}])
     assert error.value.code == "analyze_mode_write_blocked"
+
+
+def test_analysis_mode_rejects_write_retry_before_business_calls(monkeypatch):
+    repo = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+    pipeline = Pipeline(repo, Settings(execution_mode="analyze"), None, None, None, None)
+    monkeypatch.setattr(pipeline, "task", lambda task_id: {"id": task_id})
+    pipeline.retry_write = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+    pipeline.issue = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+    pipeline.update = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+    pipeline.run(3, "write")
+    pipeline.retry_write.assert_not_called()
+    pipeline.issue.assert_called_once_with(3, "analyze_mode_write_blocked", {"message": "analyze 模式禁止重试病例写入"}, severity="error")
